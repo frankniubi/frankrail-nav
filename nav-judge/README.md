@@ -20,6 +20,10 @@ All endpoints accept both `/api/...` and `/nav-judge/api/...`:
 
 | Method & Path | Purpose |
 |---|---|
+| `GET /` (`GET /index.html`) | Self-contained real-time Embedding + AI Route Judge + ML Road Optimizer observability dashboard (`static/dashboard.html`). |
+| `GET /api/dashboard` | Read-only live snapshot (embedding profile, per-tier latencies, 2D PCA coordinates for all 1,213 exits + cached routes, recent judged routes, ML weights/edges/bridges/transfers; never exposes secrets). |
+| `GET /api/dashboard/exits` | Searchable/filterable table of all 1,213 exits (`category`, `q`, `limit`, `offset`) with live ML posterior scores. |
+| `POST /api/dashboard/similarity` | Interactive 192-dim cosine similarity lab (`text_a`/`text_b`/`query`) returning exact cosine, active structural cues, and Top-8 nearest-neighbor exits + cached routes (`< 5 ms`). |
 | `GET /api/health` | Status, cache size, hit rate, `enabled` bool, model info, ML stats (never exposes API keys). |
 | `POST /api/judge` | Evaluates Top-K candidate itineraries; returns `approved_indices`, `rejected`, `flagged_non_exits`, `cached`, `cache_tier`, `model`, `latency_ms`. |
 | `POST /api/classify-exit` | On-the-fly semantic classification + cache of newly built station exits. |

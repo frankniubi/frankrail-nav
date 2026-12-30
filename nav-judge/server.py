@@ -5,8 +5,12 @@ Pure Python 3 stdlib ThreadingHTTPServer (< 1s startup, zero pip deps).
 Binds to 127.0.0.1:18421 by default and is reverse-proxy friendly under
 `https://mtrmap.mcbar.cc/nav-judge/`.
 
-Endpoints (accepted both at `/api/...` and `/nav-judge/api/...`):
+Endpoints (accepted both at `/...` and `/nav-judge/...`):
+  - GET  /  (or /index.html)      Live observability dashboard
   - GET  /api/health
+  - GET  /api/dashboard           Live Embedding + Judge + ML snapshot (gzip)
+  - GET  /api/dashboard/exits     Searchable/filterable 1,213 exits table
+  - POST /api/dashboard/similarity Interactive 192-dim cosine + Top-8 lab
   - POST /api/judge
   - POST /api/classify-exit
   - POST /api/telemetry
@@ -192,12 +196,58 @@ class NavJudgeHandler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
         path = _normalize_route_path(self.path)
+
+        if path in ("/", "", "/index.html"):
+            dash_file = HERE / "static" / "dashboard.html"
+            if not dash_file.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "dashboard_not_found"})
+                return
+            raw = dash_file.read_bytes()
+            if len(raw) > 1024 and self._accepts_gzip():
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    "text/html; charset=utf-8",
+                    gzip.compress(raw, 5),
+                    gzipped=True,
+                    cache_control="no-cache",
+                )
+            else:
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    "text/html; charset=utf-8",
+                    raw,
+                    cache_control="no-cache",
+                )
+            return
 
         if path == "/api/health" or path == "/health":
             info = self.engine.health_stats()
             info["uptime_sec"] = round(time.time() - self.server.started_at, 1)  # type: ignore[attr-defined]
             self._send_json(HTTPStatus.OK, info)
+            return
+
+        if path == "/api/dashboard":
+            uptime = round(time.time() - self.server.started_at, 1)  # type: ignore[attr-defined]
+            snap = self.engine.dashboard_snapshot(uptime_sec=uptime)
+            self._send_json(HTTPStatus.OK, snap, allow_gzip=True, cache_control="no-store")
+            return
+
+        if path == "/api/dashboard/exits":
+            qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            category = (qs.get("category") or [""])[0]
+            q = (qs.get("q") or [""])[0]
+            try:
+                limit = int((qs.get("limit") or ["100"])[0])
+            except ValueError:
+                limit = 100
+            try:
+                offset = int((qs.get("offset") or ["0"])[0])
+            except ValueError:
+                offset = 0
+            data = self.engine.query_exits(category=category, q=q, limit=limit, offset=offset)
+            self._send_json(HTTPStatus.OK, data, allow_gzip=True, cache_control="no-store")
             return
 
         if path == "/api/ml-weights":
@@ -279,6 +329,24 @@ class NavJudgeHandler(BaseHTTPRequestHandler):
             self._send_json(status, result)
             return
 
+        if path == "/api/dashboard/similarity":
+            if not self.server.telemetry_limiter.allow(ip):  # type: ignore[attr-defined]
+                self._send_json(
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    {"error": "rate_limited"},
+                    extra_headers=[("Retry-After", "60")],
+                )
+                return
+            try:
+                body = self._read_json_body()
+            except Exception as e:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid_json: {e}"})
+                return
+            result = self.engine.analyze_similarity(body)
+            status = HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST
+            self._send_json(status, result)
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
 
@@ -311,10 +379,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         semantics_path=Path(args.semantics_path) if args.semantics_path else None,
     )
     srv = create_server(cfg)
+    pca_ms = srv.engine.warm_dashboard_cache()
     boot_ms = (time.perf_counter() - t0) * 1000.0
     sys.stderr.write(
         f"[nav-judge] listening on http://{cfg.host}:{cfg.port} "
-        f"(boot={boot_ms:.1f}ms, llm_enabled={cfg.llm_enabled}, model={cfg.chat_model})\n"
+        f"(boot={boot_ms:.1f}ms, pca_warm={pca_ms:.1f}ms, llm_enabled={cfg.llm_enabled}, model={cfg.chat_model})\n"
     )
 
     def _shutdown(_signum: int, _frame: Any) -> None:

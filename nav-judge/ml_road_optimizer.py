@@ -34,6 +34,17 @@ EXIT_ROLE_PRIORS: dict[str, tuple[float, float]] = {
 # 8-feature + bias online SGD logistic model predicting edge passability P(pass=1|x)
 # Features: [bias, norm_width, is_offroad, is_stairway, is_tunnel, is_elevated, norm_grade, log_comp, is_stitched]
 DEFAULT_SGD_WEIGHTS: list[float] = [1.4, 0.35, -0.55, -0.45, -0.05, 0.05, -1.2, 0.25, -0.20]
+SGD_FEATURE_SPECS: tuple[dict[str, str], ...] = (
+    {"key": "bias", "label_zh": "基础通行偏置", "label_en": "Base Passability Bias"},
+    {"key": "norm_width", "label_zh": "道路宽度权重", "label_en": "Road Width"},
+    {"key": "is_offroad", "label_zh": "非铺装/土路惩罚", "label_en": "Off-road Surface"},
+    {"key": "is_stairway", "label_zh": "阶梯/楼梯坡段", "label_en": "Stairway Segment"},
+    {"key": "is_tunnel", "label_zh": "地下隧道层级", "label_en": "Tunnel Layer"},
+    {"key": "is_elevated", "label_zh": "高架/桥梁层级", "label_en": "Elevated Layer"},
+    {"key": "norm_grade", "label_zh": "纵坡陡峭度惩罚", "label_en": "Max Grade Slope"},
+    {"key": "log_comp", "label_zh": "主路网连通规模", "label_en": "Connected Component"},
+    {"key": "is_stitched", "label_zh": "自动缝合微断口", "label_en": "Stitched Micro-Gap"},
+)
 SGD_LR = 0.05
 SGD_L2 = 1e-3
 
@@ -1041,3 +1052,120 @@ class MlRoadOptimizer:
         out["version"] = self._version
         out["snapshot_exists"] = self.snapshot_path.is_file()
         return out
+
+    def get_exit_posterior_map(self) -> dict[str, dict[str, Any]]:
+        """Returns read-only per-exit Bayesian posterior stats keyed by '<stationId>:<exitCode>'."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT exit_key, prior_category, alpha, beta, use_success_count, use_fail_count, judge_reject_count "
+                "FROM exit_posteriors"
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            a = float(r["alpha"])
+            b = float(r["beta"])
+            out[str(r["exit_key"])] = {
+                "score": round(a / max(1e-6, a + b), 4),
+                "alpha": round(a, 2),
+                "beta": round(b, 2),
+                "use_success_count": int(r["use_success_count"]),
+                "use_fail_count": int(r["use_fail_count"]),
+                "judge_reject_count": int(r["judge_reject_count"]),
+            }
+        return out
+
+    def dashboard_summary(self, top_n: int = 25) -> dict[str, Any]:
+        """Builds a comprehensive, read-only ML optimizer snapshot for the monitoring dashboard."""
+        payload, _ = self.get_ml_weights()
+        with self._lock:
+            edge_rows = self._conn.execute("SELECT * FROM edge_posteriors").fetchall()
+            tr_rows = self._conn.execute(
+                "SELECT pair_key, station_a, station_b, ewma_sec, min_sec, max_sec, sample_count, updated_at "
+                "FROM transfer_posteriors ORDER BY sample_count DESC, updated_at DESC LIMIT 40"
+            ).fetchall()
+            cand_gaps_row = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM trajectory_gap_clusters WHERE verified = 0"
+            ).fetchone()
+            ev_type_rows = self._conn.execute(
+                "SELECT event_type, COUNT(*) AS c FROM telemetry_events GROUP BY event_type"
+            ).fetchall()
+            sgd_w = list(self._sgd_weights)
+            version = self._version
+            total_events = self._total_events
+            sgd_updates = self._sgd_updates
+
+        penalized: list[dict[str, Any]] = []
+        for r in edge_rows:
+            pen, quar = self._compute_edge_penalty(r)
+            a = float(r["alpha"])
+            b = float(r["beta"])
+            fail_prob = b / max(1e-6, a + b)
+            penalized.append(
+                {
+                    "edge_id": int(r["edge_id"]),
+                    "penalty": 12.0 if quar else pen,
+                    "quarantined": quar,
+                    "fail_prob": round(fail_prob, 4),
+                    "alpha": round(a, 2),
+                    "beta": round(b, 2),
+                    "obs_count": int(r["obs_count"]),
+                    "stuck_count": int(r["stuck_count"]),
+                    "abandoned_count": int(r["abandoned_count"]),
+                    "selected_count": int(r["selected_count"]),
+                    "ewma_speed_mps": round(float(r["ewma_speed_mps"]), 2),
+                    "expected_speed_mps": round(float(r["expected_speed_mps"]), 2),
+                    "width_m": round(float(r["width_m"]), 1),
+                    "max_grade": round(float(r["max_grade"]), 3),
+                    "updated_at": round(float(r["updated_at"]), 1),
+                }
+            )
+        penalized.sort(
+            key=lambda x: (1 if x["quarantined"] else 0, x["penalty"], x["stuck_count"], x["obs_count"]),
+            reverse=True,
+        )
+
+        named_weights: list[dict[str, Any]] = []
+        for spec, cur_w, def_w in zip(SGD_FEATURE_SPECS, sgd_w, DEFAULT_SGD_WEIGHTS):
+            named_weights.append(
+                {
+                    "key": spec["key"],
+                    "label_zh": spec["label_zh"],
+                    "label_en": spec["label_en"],
+                    "weight": round(float(cur_w), 4),
+                    "default_weight": round(float(def_w), 4),
+                    "delta": round(float(cur_w) - float(def_w), 4),
+                }
+            )
+
+        learned_transfers = [
+            {
+                "pair_key": str(r["pair_key"]),
+                "station_a": int(r["station_a"]),
+                "station_b": int(r["station_b"]),
+                "ewma_sec": round(float(r["ewma_sec"]), 1),
+                "min_sec": round(float(r["min_sec"]), 1),
+                "max_sec": round(float(r["max_sec"]), 1),
+                "sample_count": int(r["sample_count"]),
+                "updated_at": round(float(r["updated_at"]), 1),
+            }
+            for r in tr_rows
+        ]
+
+        return {
+            "version": version,
+            "total_events": total_events,
+            "tracked_edges": len(edge_rows),
+            "quarantined_count": len(payload["quarantined_edges"]),
+            "quarantined_edges": list(payload["quarantined_edges"]),
+            "top_penalized_edges": penalized[: max(1, int(top_n))],
+            "verified_bridges": list(payload["learned_bridges"]),
+            "verified_bridges_count": len(payload["learned_bridges"]),
+            "candidate_gap_clusters": int(cand_gaps_row["c"]) if cand_gaps_row else 0,
+            "learned_transfers": learned_transfers,
+            "learned_transfers_count": len(learned_transfers),
+            "tracked_exits": int(payload["model_stats"]["tracked_exits"]),
+            "sgd_updates": sgd_updates,
+            "sgd_weights": named_weights,
+            "telemetry_by_type": {str(r["event_type"]): int(r["c"]) for r in ev_type_rows},
+            "snapshot_exists": self.snapshot_path.is_file(),
+        }

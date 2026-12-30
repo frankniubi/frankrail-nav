@@ -1,0 +1,2062 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FrankRail 导航智能监控看板 · Embedding &amp; AI Route Judge &amp; ML</title>
+<style>
+  :root {
+    --bg: #f1f5f9;
+    --surface: #ffffff;
+    --surface-subtle: #f8fafc;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --ink: #0f172a;
+    --ink-2: #334155;
+    --muted: #64748b;
+    --muted-2: #94a3b8;
+    --accent: #0284c7;
+    --accent-soft: #e0f2fe;
+    --ok: #059669;
+    --ok-soft: #d1fae5;
+    --warn: #d97706;
+    --warn-soft: #fef3c7;
+    --danger: #dc2626;
+    --danger-soft: #fee2e2;
+    --violet: #7c3aed;
+    --violet-soft: #ede9fe;
+    --pink: #db2777;
+    --pink-soft: #fce7f3;
+    --cat-street: #0ea5e9;
+    --cat-platform: #ef4444;
+    --cat-transfer: #f59e0b;
+    --cat-concourse: #8b5cf6;
+    --cat-walkway: #10b981;
+    --cat-nonexit: #64748b;
+    --cat-route: #ec4899;
+    --radius: 12px;
+    --radius-sm: 8px;
+    --shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 4px 12px rgba(15, 23, 42, 0.03);
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  .num { font-variant-numeric: tabular-nums; }
+  .mono { font-family: var(--font-mono); }
+
+  /* Top Header */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    background: rgba(255, 255, 255, 0.92);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 10px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .brand-logo {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    background: linear-gradient(135deg, #0f172a 0%, #0284c7 100%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    flex-shrink: 0;
+    box-shadow: 0 2px 6px rgba(2, 132, 199, 0.25);
+  }
+  .brand-title {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+  .brand-sub {
+    font-size: 11.5px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .topbar-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--ink-2);
+    font-weight: 500;
+  }
+  .dot-live {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ok);
+    box-shadow: 0 0 0 3px rgba(5, 150, 105, 0.18);
+  }
+  .dot-live.offline {
+    background: var(--danger);
+    box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.18);
+  }
+  .toggle-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    user-select: none;
+    font-size: 12px;
+    color: var(--ink-2);
+    transition: border-color .15s, background .15s;
+  }
+  .toggle-pill:hover { border-color: var(--border-strong); background: var(--surface-subtle); }
+  .toggle-pill input { margin: 0; accent-color: var(--accent); cursor: pointer; }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 5px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background .15s, border-color .15s, transform .05s;
+  }
+  .btn:hover { background: var(--surface-subtle); border-color: #94a3b8; }
+  .btn:active { transform: translateY(0.5px); }
+  .btn-primary {
+    background: var(--ink);
+    border-color: var(--ink);
+    color: #fff;
+  }
+  .btn-primary:hover { background: #1e293b; border-color: #1e293b; }
+  .btn-sm { padding: 3px 8px; font-size: 11.5px; font-weight: 500; }
+
+  /* Main Container */
+  .container {
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 16px 20px 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  /* KPI Strip */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .kpi-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+  }
+  .kpi-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .kpi-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.01em;
+  }
+  .kpi-badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    white-space: nowrap;
+  }
+  .kpi-badge.ok { background: var(--ok-soft); color: var(--ok); }
+  .kpi-badge.warn { background: var(--warn-soft); color: var(--warn); }
+  .kpi-badge.violet { background: var(--violet-soft); color: var(--violet); }
+  .kpi-value {
+    font-size: 24px;
+    font-weight: 750;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+    line-height: 1.15;
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .kpi-unit {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted);
+  }
+  .kpi-bar {
+    height: 7px;
+    border-radius: 999px;
+    background: #e2e8f0;
+    overflow: hidden;
+    display: flex;
+  }
+  .kpi-bar > span { height: 100%; transition: width .3s ease; }
+  .kpi-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .kpi-meta strong { color: var(--ink-2); font-weight: 600; }
+
+  /* Main Split Grids */
+  .grid-12 {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    gap: 16px;
+    align-items: start;
+  }
+  .col-7 { grid-column: span 7; min-width: 0; }
+  .col-5 { grid-column: span 5; min-width: 0; }
+  .col-12 { grid-column: span 12; min-width: 0; }
+
+  /* Cards */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    overflow: hidden;
+    min-width: 0;
+  }
+  .card-head {
+    padding: 13px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .card-title-wrap { min-width: 0; }
+  .card-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .card-sub {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+  .card-body { padding: 14px 16px; }
+  .card-body.flush { padding: 0; }
+
+  /* Category Filter Chips */
+  .chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink-2);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    user-select: none;
+    transition: all .14s;
+  }
+  .chip:hover { border-color: var(--border-strong); background: var(--surface-subtle); }
+  .chip.active {
+    background: var(--ink);
+    border-color: var(--ink);
+    color: #fff;
+  }
+  .chip.muted {
+    opacity: 0.42;
+    background: var(--surface-subtle);
+  }
+  .chip-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .chip-count {
+    font-size: 10.5px;
+    opacity: 0.78;
+  }
+
+  /* Scatter Plot */
+  .pca-wrap {
+    position: relative;
+    width: 100%;
+    height: 365px;
+    background: linear-gradient(180deg, #fafcff 0%, #f8fafc 100%);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    margin-top: 10px;
+    overflow: hidden;
+  }
+  #pcaCanvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: grab;
+  }
+  #pcaCanvas:active { cursor: grabbing; }
+  .pca-tooltip {
+    position: absolute;
+    pointer-events: none;
+    z-index: 20;
+    background: rgba(15, 23, 42, 0.94);
+    color: #f8fafc;
+    padding: 8px 11px;
+    border-radius: 8px;
+    font-size: 11.5px;
+    max-width: 290px;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.25);
+    display: none;
+    line-height: 1.45;
+  }
+  .pca-tooltip .tt-title { font-weight: 700; font-size: 12px; margin-bottom: 3px; }
+  .pca-tooltip .tt-dest { color: #cbd5e1; word-break: break-word; }
+  .pca-tooltip .tt-meta { color: #94a3b8; margin-top: 4px; font-size: 11px; }
+
+  .quality-strip {
+    margin-top: 10px;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .q-tile {
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 7px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .q-tile-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .q-tile-val {
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  /* Similarity Lab */
+  .lab-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-bottom: 10px;
+  }
+  .preset-btn {
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    color: var(--ink-2);
+    font-size: 11px;
+    cursor: pointer;
+    transition: all .14s;
+  }
+  .preset-btn:hover { background: var(--accent-soft); border-color: #7dd3fc; color: #0369a1; }
+
+  .lab-form {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .input-group {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .input-group label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--ink-2);
+  }
+  .text-input {
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 12.5px;
+    font-family: var(--font-sans);
+    outline: none;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  .text-input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.14);
+  }
+  .lab-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .sim-score-box {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+  }
+  .sim-score-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .sim-big {
+    font-size: 22px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+  }
+  .sim-track {
+    position: relative;
+    height: 8px;
+    border-radius: 999px;
+    background: #e2e8f0;
+    margin: 7px 0 6px;
+    overflow: visible;
+  }
+  .sim-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #0ea5e9, #10b981);
+    transition: width .25s ease;
+  }
+  .sim-thresh {
+    position: absolute;
+    top: -3px;
+    bottom: -3px;
+    width: 2px;
+    background: var(--ink);
+    border-radius: 2px;
+  }
+  .cue-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 6px;
+  }
+  .cue-tag {
+    font-size: 10.5px;
+    font-family: var(--font-mono);
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: #e0f2fe;
+    color: #0369a1;
+    font-weight: 600;
+  }
+  .cue-tag.warn { background: #fee2e2; color: #b91c1c; }
+  .cue-tag.amber { background: #fef3c7; color: #b45309; }
+  .cue-tag.neutral { background: #e2e8f0; color: #334155; }
+
+  .nn-section-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--muted);
+    margin: 11px 0 6px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .nn-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-height: 175px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+  .nn-item {
+    display: grid;
+    grid-template-columns: 52px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-size: 11.5px;
+  }
+  .nn-score {
+    font-family: var(--font-mono);
+    font-weight: 700;
+    font-size: 11.5px;
+    text-align: center;
+    padding: 2px 5px;
+    border-radius: 5px;
+    background: var(--surface-subtle);
+    color: var(--ink);
+  }
+  .nn-main { min-width: 0; }
+  .nn-name {
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .nn-dest {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Category Badges */
+  .cat-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .cat-STREET_EXIT { background: #e0f2fe; color: #0369a1; }
+  .cat-PLATFORM_HALL { background: #fee2e2; color: #b91c1c; }
+  .cat-TRANSFER_CORRIDOR { background: #fef3c7; color: #b45309; }
+  .cat-CONCOURSE { background: #ede9fe; color: #6d28d9; }
+  .cat-WALKWAY_TUNNEL { background: #d1fae5; color: #047857; }
+  .cat-NON_EXIT_SIGN { background: #e2e8f0; color: #334155; }
+
+  /* Tables */
+  .table-scroll {
+    width: 100%;
+    overflow-x: auto;
+    max-height: 430px;
+    overflow-y: auto;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  thead th {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    background: var(--surface-subtle);
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 11.5px;
+    text-align: left;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  tbody td {
+    padding: 8px 12px;
+    border-bottom: 1px solid #f1f5f9;
+    vertical-align: top;
+    color: var(--ink-2);
+  }
+  tbody tr:hover { background: #f8fafc; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .badge-ok { background: var(--ok-soft); color: var(--ok); }
+  .badge-danger { background: var(--danger-soft); color: var(--danger); }
+  .badge-slate { background: #e2e8f0; color: #334155; }
+  .badge-blue { background: var(--accent-soft); color: var(--accent); }
+
+  /* Posterior mini bar */
+  .post-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .post-bar {
+    width: 44px;
+    height: 6px;
+    border-radius: 999px;
+    background: #e2e8f0;
+    overflow: hidden;
+  }
+  .post-bar > span { display: block; height: 100%; border-radius: 999px; }
+
+  /* SGD Diverging Bar Chart */
+  .sgd-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .sgd-row {
+    display: grid;
+    grid-template-columns: 122px minmax(0, 1fr) 56px;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+  .sgd-name {
+    color: var(--ink-2);
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .sgd-track {
+    position: relative;
+    height: 14px;
+    background: #f1f5f9;
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .sgd-zero {
+    position: absolute;
+    left: 50%;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: #94a3b8;
+  }
+  .sgd-bar {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    border-radius: 3px;
+    transition: all .25s ease;
+  }
+  .sgd-val {
+    text-align: right;
+    font-family: var(--font-mono);
+    font-weight: 600;
+    font-size: 11.5px;
+  }
+
+  /* Sub-tabs inside ML Card */
+  .subtabs {
+    display: flex;
+    gap: 6px;
+    border-bottom: 1px solid var(--border);
+    margin: 14px 0 10px;
+    padding-bottom: 8px;
+    flex-wrap: wrap;
+  }
+  .subtab {
+    padding: 4px 10px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .subtab:hover { background: var(--surface-subtle); color: var(--ink); }
+  .subtab.active {
+    background: var(--ink);
+    color: #fff;
+  }
+
+  .empty-state {
+    padding: 20px 14px;
+    text-align: center;
+    color: var(--muted);
+    background: var(--surface-subtle);
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+  }
+
+  .exits-toolbar {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-subtle);
+  }
+  .search-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .search-row .text-input { flex: 1; min-width: 180px; }
+
+  .chain-pills {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  @media (max-width: 1120px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .col-7, .col-5 { grid-column: span 12; }
+  }
+  @media (max-width: 640px) {
+    .kpi-grid { grid-template-columns: 1fr; }
+    .quality-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="5" cy="18" r="2.5"></circle>
+          <circle cx="19" cy="6" r="2.5"></circle>
+          <circle cx="12" cy="12" r="2.5"></circle>
+          <path d="M7 16.5L10.3 13.7M13.7 10.3L17 7.5"></path>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-title">FrankRail 导航智能监控看板</div>
+        <div class="brand-sub">Embedding 语义向量引擎 · AI 路线裁判 · 在线机器学习路网优化</div>
+      </div>
+    </div>
+    <div class="topbar-controls">
+      <span class="status-pill" id="serviceStatusPill" title="正在加载服务状态...">
+        <span class="dot-live" id="statusDot"></span>
+        <span id="serviceModelText">连接中...</span>
+      </span>
+      <span class="status-pill num" id="uptimePill">运行 —</span>
+      <label class="toggle-pill">
+        <input type="checkbox" id="autoRefreshToggle" checked>
+        <span>自动刷新 10s</span>
+      </label>
+      <button class="btn" id="manualRefreshBtn" type="button">立即刷新</button>
+      <span class="mono" id="lastUpdatedText" style="font-size:11px;color:var(--muted);">—</span>
+    </div>
+  </div>
+</header>
+
+<main class="container">
+  <!-- Section 1: Top KPI Strip -->
+  <section class="kpi-grid" aria-label="核心运行指标">
+    <div class="kpi-card">
+      <div class="kpi-head">
+        <span class="kpi-label">Embedding 向量引擎</span>
+        <span class="kpi-badge" id="kpiEmbedBadge">192D 本地双语</span>
+      </div>
+      <div class="kpi-value num">
+        <span id="kpiEmbedTitle">本地 192 维双语向量</span>
+      </div>
+      <div class="kpi-bar" id="kpiEmbedDimBar">
+        <span style="width:66.7%;background:#0284c7;" title="128D 文本向量"></span>
+        <span style="width:33.3%;background:#6366f1;" title="64D 结构拓扑向量"></span>
+      </div>
+      <div class="kpi-meta num" id="kpiEmbedMeta">
+        <span>文本 <strong>128D</strong></span>
+        <span>结构 <strong>64D</strong></span>
+        <span>阈值 <strong>0.93</strong></span>
+        <span id="kpiPcaVar">PCA 2D —</span>
+      </div>
+    </div>
+
+    <div class="kpi-card">
+      <div class="kpi-head">
+        <span class="kpi-label">二级语义缓存命中</span>
+        <span class="kpi-badge ok num" id="kpiRouteCacheBadge">路线缓存 —</span>
+      </div>
+      <div class="kpi-value num">
+        <span id="kpiHitRate">—</span>
+        <span class="kpi-unit" id="kpiReqTotal">累计 0 次判定</span>
+      </div>
+      <div class="kpi-bar" id="kpiTierBar">
+        <span style="width:0%;background:#10b981;"></span>
+        <span style="width:0%;background:#0ea5e9;"></span>
+        <span style="width:0%;background:#8b5cf6;"></span>
+        <span style="width:0%;background:#f59e0b;"></span>
+      </div>
+      <div class="kpi-meta num" id="kpiTierMeta">
+        <span>精确 <strong>0</strong></span>
+        <span>向量 <strong>0</strong></span>
+        <span>小AI <strong>0</strong></span>
+        <span>降级 <strong>0</strong></span>
+      </div>
+    </div>
+
+    <div class="kpi-card">
+      <div class="kpi-head">
+        <span class="kpi-label">出入口语义索引库</span>
+        <span class="kpi-badge warn num" id="kpiNonStreetBadge">非街口隔离 —</span>
+      </div>
+      <div class="kpi-value num">
+        <span id="kpiExitsTotal">—</span>
+        <span class="kpi-unit" id="kpiExitsSub">街面可用 —</span>
+      </div>
+      <div class="kpi-bar" id="kpiCatBar"></div>
+      <div class="kpi-meta num" id="kpiCatMeta">加载中...</div>
+    </div>
+
+    <div class="kpi-card">
+      <div class="kpi-head">
+        <span class="kpi-label">在线 ML 路网优化</span>
+        <span class="kpi-badge violet num" id="kpiMlVerBadge">v—</span>
+      </div>
+      <div class="kpi-value num">
+        <span id="kpiMlEvents">0</span>
+        <span class="kpi-unit">遥测事件</span>
+      </div>
+      <div class="kpi-bar" id="kpiMlBar">
+        <span style="width:100%;background:#cbd5e1;"></span>
+      </div>
+      <div class="kpi-meta num" id="kpiMlMeta">
+        <span>追踪边 <strong>0</strong></span>
+        <span>隔离坏边 <strong>0</strong></span>
+        <span>微断口桥 <strong>0</strong></span>
+        <span>SGD <strong>0</strong></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 2: 2D PCA Scatter Plot + Live Similarity Lab -->
+  <section class="grid-12">
+    <div class="card col-7">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <div class="card-title">
+            <span>Embedding 向量分布散点图</span>
+            <span class="badge badge-blue num" id="pcaCountBadge">1,213 点</span>
+          </div>
+          <div class="card-sub">192 维实际向量 2D PCA 主成分投影 · 悬停查看站名/出口/类别，支持滚轮缩放与拖拽</div>
+        </div>
+        <div style="display:flex;gap:5px;align-items:center;">
+          <button class="btn btn-sm" id="pcaNonStreetOnlyBtn" type="button">仅看非街口</button>
+          <button class="btn btn-sm" id="pcaZoomInBtn" type="button" title="放大">+</button>
+          <button class="btn btn-sm" id="pcaZoomOutBtn" type="button" title="缩小">−</button>
+          <button class="btn btn-sm" id="pcaResetBtn" type="button">重置</button>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="chip-row" id="pcaLegend"></div>
+        <div class="pca-wrap">
+          <canvas id="pcaCanvas"></canvas>
+          <div class="pca-tooltip" id="pcaTooltip"></div>
+        </div>
+        <div class="quality-strip num" id="embedQualityStrip"></div>
+      </div>
+    </div>
+
+    <div class="card col-5">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <div class="card-title">
+            <span>实时 Embedding 相似度实验室</span>
+            <span class="badge badge-ok num" id="labLatencyBadge">就绪</span>
+          </div>
+          <div class="card-sub">输入任意出入口或两条文本，实时计算 192D 余弦相似度与 Top-8 近邻</div>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="lab-presets" id="labPresets">
+          <button class="preset-btn" type="button" data-a="树园北 A1 上行月台厅A" data-b="树园北 E2 都会路出口">月台厅 vs 街口</button>
+          <button class="preset-btn" type="button" data-a="上行月台厅A" data-b="下行月台厅B">同类月台厅</button>
+          <button class="preset-btn" type="button" data-a="大东方道 | 换乘黄线" data-b="穿林路 | 换乘10号线">双用途街口+换乘</button>
+          <button class="preset-btn" type="button" data-a="转乘高速铁路" data-b="">纯换乘通道</button>
+          <button class="preset-btn" type="button" data-a="注意：快捷电梯暂停运行" data-b="">暂停运行告示</button>
+        </div>
+
+        <form class="lab-form" id="labForm">
+          <div class="input-group">
+            <label for="labTextA">文本 A / 检索关键词</label>
+            <input class="text-input" id="labTextA" type="text" placeholder="例如：树园北 A1 上行月台厅A" value="树园北 A1 上行月台厅A">
+          </div>
+          <div class="input-group">
+            <label for="labTextB">文本 B（可选，填写即计算双文本余弦对比）</label>
+            <input class="text-input" id="labTextB" type="text" placeholder="例如：树园北 E2 都会路出口" value="树园北 E2 都会路出口">
+          </div>
+          <div class="lab-actions">
+            <span style="font-size:11px;color:var(--muted);" id="labHint">点击按钮或按回车即时检索</span>
+            <button class="btn btn-primary" type="submit" id="labRunBtn">计算向量相似度</button>
+          </div>
+        </form>
+
+        <div class="sim-score-box" id="labResultSummary" style="display:none;">
+          <div class="sim-score-top" id="labPairRow">
+            <div>
+              <div style="font-size:11px;color:var(--muted);">192D 综合余弦相似度</div>
+              <div class="sim-big num" id="labCosineVal">—</div>
+            </div>
+            <div style="text-align:right;font-size:11.5px;color:var(--muted);" class="num" id="labSubCosines"></div>
+          </div>
+          <div class="sim-track" id="labSimTrack">
+            <div class="sim-fill" id="labSimFill" style="width:0%;"></div>
+            <div class="sim-thresh" id="labSimThresh" style="left:93%;" title="语义缓存命中阈值 0.93"></div>
+          </div>
+          <div style="font-size:11px;color:var(--muted);margin-top:4px;">命中结构特征标签（64D）：</div>
+          <div class="cue-list" id="labCuesBox"></div>
+        </div>
+
+        <div class="nn-section-title">
+          <span>Top-8 最相近出入口（1,213 库）</span>
+          <span class="num" id="labNnExitsCount" style="font-weight:500;">—</span>
+        </div>
+        <div class="nn-list" id="labNnExits">
+          <div class="empty-state">正在计算默认示例向量...</div>
+        </div>
+
+        <div class="nn-section-title">
+          <span>Top-8 最相近已判路线缓存</span>
+          <span class="num" id="labNnRoutesCount" style="font-weight:500;">—</span>
+        </div>
+        <div class="nn-list" id="labNnRoutes" style="max-height:125px;">
+          <div class="empty-state">暂无缓存路线匹配</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 3: Recent AI Route Judge Stream -->
+  <section class="card">
+    <div class="card-head">
+      <div class="card-title-wrap">
+        <div class="card-title">
+          <span>最近 AI 路线判定流</span>
+          <span class="badge badge-slate num" id="routesCountBadge">0 条</span>
+        </div>
+        <div class="card-sub">展示最近 50 条已持久化的 AI 路线判定结果、拦截理由与语义缓存命中情况</div>
+      </div>
+      <div class="chain-pills" id="modelChainBox"></div>
+    </div>
+    <div class="card-body flush">
+      <div class="table-scroll" style="max-height:290px;">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:110px;">指纹</th>
+              <th>路线摘要</th>
+              <th style="width:130px;">判定结果</th>
+              <th>驳回理由 / 标记非街口</th>
+              <th style="width:82px;">缓存命中</th>
+              <th style="width:135px;">判定模型</th>
+              <th style="width:135px;">最近命中</th>
+            </tr>
+          </thead>
+          <tbody id="recentRoutesBody">
+            <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">正在加载判定流...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 4: 1,213 Exits Semantic Table + ML Weights & Road State -->
+  <section class="grid-12">
+    <div class="card col-7">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <div class="card-title">
+            <span>出入口语义检索表</span>
+            <span class="badge badge-blue num" id="exitsMatchedBadge">—</span>
+          </div>
+          <div class="card-sub">覆盖全部 1,213 个站点的出入口语义分类、AI 置信度与 ML 贝叶斯后验可用分</div>
+        </div>
+      </div>
+      <div class="exits-toolbar">
+        <div class="chip-row" id="exitsCategoryFilters"></div>
+        <div class="search-row">
+          <input class="text-input" id="exitsSearchInput" type="search" placeholder="搜索站名（中/英）、出口号（如 A1 / E7）、目的地或分类理由...">
+          <span style="font-size:11.5px;color:var(--muted);" class="num" id="exitsPageInfo">—</span>
+        </div>
+      </div>
+      <div class="card-body flush">
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:155px;">站点 / 出口</th>
+                <th style="width:108px;">语义类别</th>
+                <th>目的地标识</th>
+                <th style="width:62px;">置信度</th>
+                <th style="width:105px;">ML 后验分</th>
+                <th style="width:120px;">分类理由</th>
+              </tr>
+            </thead>
+            <tbody id="exitsTableBody">
+              <tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px;">正在加载出入口语义库...</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div id="exitsMoreWrap" style="display:none;padding:10px 16px;border-top:1px solid var(--border);text-align:center;background:var(--surface-subtle);">
+          <button class="btn btn-sm" id="exitsLoadMoreBtn" type="button">加载更多出入口</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card col-5">
+      <div class="card-head">
+        <div class="card-title-wrap">
+          <div class="card-title">
+            <span>机器学习权重与路网优化面板</span>
+            <span class="badge badge-slate num" id="mlSgdBadge">SGD 0 次更新</span>
+          </div>
+          <div class="card-sub">9 维在线 SGD 边通行性权重、隔离坏边、微断口桥与实测换乘耗时</div>
+        </div>
+      </div>
+      <div class="card-body">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+          <span style="font-size:12px;font-weight:700;color:var(--ink);">9 维在线 SGD 通行性特征权重</span>
+          <span style="font-size:11px;color:var(--muted);">绿=促进通行 · 红=惩罚通行</span>
+        </div>
+        <div class="sgd-list" id="sgdWeightsChart"></div>
+
+        <div class="subtabs" id="mlSubtabs">
+          <button class="subtab active" type="button" data-tab="edges">隔离与惩罚边 <span class="num" id="tabCntEdges">(0)</span></button>
+          <button class="subtab" type="button" data-tab="bridges">微断口桥 <span class="num" id="tabCntBridges">(0)</span></button>
+          <button class="subtab" type="button" data-tab="transfers">实测换乘 <span class="num" id="tabCntTransfers">(0)</span></button>
+        </div>
+
+        <div id="mlTabEdges"></div>
+        <div id="mlTabBridges" style="display:none;"></div>
+        <div id="mlTabTransfers" style="display:none;"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+(function() {
+  "use strict";
+
+  const CAT_META = {
+    STREET_EXIT:       { label: "街面出入口", color: "#0ea5e9", order: 0 },
+    PLATFORM_HALL:     { label: "站内月台厅", color: "#ef4444", order: 1 },
+    TRANSFER_CORRIDOR: { label: "换乘通道",   color: "#f59e0b", order: 2 },
+    CONCOURSE:         { label: "室内站厅",   color: "#8b5cf6", order: 3 },
+    WALKWAY_TUNNEL:    { label: "步行连廊",   color: "#10b981", order: 4 },
+    NON_EXIT_SIGN:     { label: "非出入口告示", color: "#64748b", order: 5 },
+  };
+  const CAT_KEYS = Object.keys(CAT_META);
+
+  const state = {
+    dashboard: null,
+    visibleCats: new Set([...CAT_KEYS, "JUDGED_ROUTE"]),
+    pcaView: { zoom: 1.0, panX: 0.0, panY: 0.0 },
+    pcaBounds: { minX: -0.6, maxX: 0.6, minY: -0.6, maxY: 0.6 },
+    labPoints: { a: null, b: null },
+    exitsFilter: { category: "ALL", q: "", limit: 100, offset: 0, items: [], totalMatched: 0, totalAll: 0 },
+    activeMlTab: "edges",
+    refreshTimer: null,
+    labInitialized: false,
+    dragging: false,
+    dragStart: null,
+  };
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtUptime(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${s % 60}s`;
+    return `${s}s`;
+  }
+
+  function fmtTime(ts) {
+    if (!ts) return "—";
+    const d = new Date(Number(ts) * 1000);
+    if (isNaN(d.getTime())) return "—";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function fmtLat(v) {
+    return v == null ? "—" : `${Number(v).toFixed(1)}ms`;
+  }
+
+  function catBadgeHtml(cat) {
+    const info = CAT_META[cat] || { label: cat, color: "#64748b" };
+    return `<span class="cat-pill cat-${esc(cat)}">${esc(info.label)}</span>`;
+  }
+
+  /* ==================== Dashboard Data Fetch ==================== */
+  async function loadDashboard() {
+    try {
+      const resp = await fetch("./api/dashboard", { cache: "no-store" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      state.dashboard = data;
+      renderHeader(data);
+      renderKpis(data);
+      renderPcaLegend(data);
+      computePcaBounds(data);
+      drawPca();
+      renderEmbedQuality(data);
+      renderRecentRoutes(data);
+      renderExitsFilters(data);
+      renderMlPanel(data);
+      const now = new Date();
+      document.getElementById("lastUpdatedText").textContent =
+        `更新于 ${now.toTimeString().slice(0, 8)}`;
+      if (!state.labInitialized) {
+        state.labInitialized = true;
+        runSimilarityLab();
+      }
+    } catch (err) {
+      document.getElementById("statusDot").classList.add("offline");
+      document.getElementById("serviceModelText").textContent = "连接异常";
+      console.error("Dashboard load error:", err);
+    }
+  }
+
+  function renderHeader(data) {
+    const svc = data.service || {};
+    const dot = document.getElementById("statusDot");
+    dot.classList.toggle("offline", !data.ok);
+    const modelStr = svc.enabled ? `在线 · ${svc.chat_model || "AI"}` : "仅缓存/规则模式";
+    document.getElementById("serviceModelText").textContent = modelStr;
+    const fbs = (svc.fallback_models || []).join(" → ");
+    document.getElementById("serviceStatusPill").title =
+      `主判定模型: ${svc.chat_model || "无"}\n备选降级链: ${fbs || "无"}\n超时限制: ${svc.timeout_sec || 0}s`;
+    document.getElementById("uptimePill").textContent = `运行 ${fmtUptime(data.uptime_sec)}`;
+
+    const chainBox = document.getElementById("modelChainBox");
+    let html = `<span class="badge badge-ok">主模型: ${esc(svc.chat_model || "未启用")}</span>`;
+    const list = (svc.fallback_models || []).slice(0, 4);
+    for (const m of list) {
+      html += `<span class="badge badge-slate">${esc(m)}</span>`;
+    }
+    if ((svc.fallback_models || []).length > 4) {
+      html += `<span class="badge badge-slate">+${svc.fallback_models.length - 4}</span>`;
+    }
+    chainBox.innerHTML = html;
+  }
+
+  function renderKpis(data) {
+    const emb = data.embedding || {};
+    const ec = data.exit_categories || {};
+    const ml = data.ml || {};
+
+    // KPI 1: Embedding
+    const isHybrid = emb.embed_mode === "hybrid_api_local";
+    document.getElementById("kpiEmbedBadge").textContent =
+      isHybrid ? `混合 · ${emb.embed_model || "API"}` : `${emb.dim || 192}D 本地双语`;
+    document.getElementById("kpiEmbedTitle").textContent =
+      isHybrid ? `混合 ${emb.dim || 192} 维向量` : `本地 ${emb.dim || 192} 维双语向量`;
+    const evr = emb.pca_explained_variance_ratio || [0, 0];
+    const evrPct = (((evr[0] || 0) + (evr[1] || 0)) * 100).toFixed(1);
+    document.getElementById("kpiEmbedMeta").innerHTML =
+      `<span>文本 <strong>${emb.text_dim || 128}D</strong></span>` +
+      `<span>结构 <strong>${emb.struct_dim || 64}D</strong></span>` +
+      `<span>阈值 <strong>${Number(emb.semantic_threshold || 0.93).toFixed(2)}</strong></span>` +
+      `<span>PCA 2D <strong>${evrPct}%</strong></span>`;
+
+    // KPI 2: Cache Hit Rate
+    const reqs = Number(emb.requests_total || 0);
+    const exact = Number(emb.exact_hits || 0);
+    const sem = Number(emb.semantic_hits || 0);
+    const llm = Number(emb.llm_calls || 0);
+    const deg = Number(emb.degraded_fallbacks || 0);
+    const lat = emb.avg_latency_ms || {};
+    const persistedHits = Number(emb.persisted_hit_count || 0);
+    document.getElementById("kpiRouteCacheBadge").textContent = `路线缓存 ${emb.cache_size || 0}`;
+    if (reqs > 0) {
+      document.getElementById("kpiHitRate").textContent = `${(Number(emb.hit_rate || 0) * 100).toFixed(1)}%`;
+      document.getElementById("kpiReqTotal").textContent = `本周期 ${reqs} 次 · 累计复用 ${persistedHits}`;
+    } else if (persistedHits > 0) {
+      document.getElementById("kpiHitRate").textContent = `${persistedHits} 次复用`;
+      document.getElementById("kpiReqTotal").textContent = `SQLite 已持久化缓存`;
+    } else {
+      document.getElementById("kpiHitRate").textContent = "待命中";
+      document.getElementById("kpiReqTotal").textContent = `本周期 0 次请求`;
+    }
+
+    const denom = Math.max(1, exact + sem + llm + deg);
+    const bar = document.getElementById("kpiTierBar");
+    bar.innerHTML =
+      `<span style="width:${(exact / denom * 100).toFixed(1)}%;background:#10b981;" title="精确命中"></span>` +
+      `<span style="width:${(sem / denom * 100).toFixed(1)}%;background:#0ea5e9;" title="向量命中"></span>` +
+      `<span style="width:${(llm / denom * 100).toFixed(1)}%;background:#8b5cf6;" title="小AI判定"></span>` +
+      `<span style="width:${(deg / denom * 100).toFixed(1)}%;background:#f59e0b;" title="降级兜底"></span>`;
+
+    document.getElementById("kpiTierMeta").innerHTML =
+      `<span>精确 <strong>${exact}</strong>${lat.exact != null ? ` (${fmtLat(lat.exact)})` : ""}</span>` +
+      `<span>向量 <strong>${sem}</strong>${lat.embedding != null ? ` (${fmtLat(lat.embedding)})` : ""}</span>` +
+      `<span>小AI <strong>${llm}</strong>${lat.llm != null ? ` (${fmtLat(lat.llm)})` : ""}</span>` +
+      `<span>降级 <strong>${deg}</strong></span>`;
+
+    // KPI 3: Exits semantic DB
+    const totalEx = Number(ec.total || 0);
+    const streetEx = Number(ec.street_count || 0);
+    const nonStreetEx = Number(ec.non_street_count || 0);
+    const counts = ec.counts || {};
+    document.getElementById("kpiExitsTotal").textContent = totalEx.toLocaleString();
+    document.getElementById("kpiExitsSub").textContent = `街面可用 ${streetEx.toLocaleString()}`;
+    document.getElementById("kpiNonStreetBadge").textContent = `非街口隔离 ${nonStreetEx}`;
+
+    let catBarHtml = "";
+    for (const k of CAT_KEYS) {
+      const n = Number(counts[k] || 0);
+      const pct = totalEx > 0 ? (n / totalEx * 100) : 0;
+      if (pct > 0) {
+        catBarHtml += `<span style="width:${Math.max(1.2, pct).toFixed(2)}%;background:${CAT_META[k].color};" title="${CAT_META[k].label}: ${n}"></span>`;
+      }
+    }
+    document.getElementById("kpiCatBar").innerHTML = catBarHtml;
+    document.getElementById("kpiCatMeta").innerHTML =
+      `<span>月台厅 <strong>${counts.PLATFORM_HALL || 0}</strong></span>` +
+      `<span>换乘 <strong>${counts.TRANSFER_CORRIDOR || 0}</strong></span>` +
+      `<span>告示 <strong>${counts.NON_EXIT_SIGN || 0}</strong></span>` +
+      `<span>连廊 <strong>${counts.WALKWAY_TUNNEL || 0}</strong></span>` +
+      `<span>站厅 <strong>${counts.CONCOURSE || 0}</strong></span>`;
+
+    // KPI 4: ML Optimizer
+    document.getElementById("kpiMlVerBadge").textContent = `权重 v${ml.version || 1}`;
+    document.getElementById("kpiMlEvents").textContent = Number(ml.total_events || 0).toLocaleString();
+    const trackedEdges = Number(ml.tracked_edges || 0);
+    const quarEdges = Number(ml.quarantined_count || 0);
+    const bridges = Number(ml.verified_bridges_count || 0);
+    const sgdUpd = Number(ml.sgd_updates || 0);
+    document.getElementById("kpiMlBar").innerHTML = trackedEdges > 0
+      ? `<span style="width:${Math.max(4, (1 - quarEdges / trackedEdges) * 100).toFixed(1)}%;background:#10b981;"></span>` +
+        `<span style="width:${(quarEdges / trackedEdges * 100).toFixed(1)}%;background:#ef4444;"></span>`
+      : `<span style="width:100%;background:#cbd5e1;"></span>`;
+    document.getElementById("kpiMlMeta").innerHTML =
+      `<span>追踪边 <strong>${trackedEdges}</strong></span>` +
+      `<span>隔离坏边 <strong>${quarEdges}</strong></span>` +
+      `<span>微断口桥 <strong>${bridges}</strong></span>` +
+      `<span>SGD <strong>${sgdUpd}</strong></span>`;
+  }
+
+  /* ==================== 2D PCA Scatter Plot ==================== */
+  function renderPcaLegend(data) {
+    const counts = (data.exit_categories && data.exit_categories.counts) || {};
+    const routeCnt = (data.pca && data.pca.routes && data.pca.routes.length) || 0;
+    const totalPts = ((data.pca && data.pca.exits && data.pca.exits.length) || 0) + routeCnt;
+    document.getElementById("pcaCountBadge").textContent = `${totalPts.toLocaleString()} 点`;
+
+    const el = document.getElementById("pcaLegend");
+    let html = "";
+    for (const k of CAT_KEYS) {
+      const m = CAT_META[k];
+      const on = state.visibleCats.has(k);
+      html += `<button type="button" class="chip ${on ? "" : "muted"}" data-pcat="${k}">
+        <span class="chip-dot" style="background:${m.color};"></span>
+        <span>${m.label}</span>
+        <span class="chip-count num">${counts[k] || 0}</span>
+      </button>`;
+    }
+    const rOn = state.visibleCats.has("JUDGED_ROUTE");
+    html += `<button type="button" class="chip ${rOn ? "" : "muted"}" data-pcat="JUDGED_ROUTE">
+      <span style="color:#ec4899;font-size:12px;line-height:1;">★</span>
+      <span>已判路线</span>
+      <span class="chip-count num">${routeCnt}</span>
+    </button>`;
+    el.innerHTML = html;
+
+    el.querySelectorAll(".chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const k = btn.getAttribute("data-pcat");
+        if (state.visibleCats.has(k)) state.visibleCats.delete(k);
+        else state.visibleCats.add(k);
+        renderPcaLegend(state.dashboard);
+        drawPca();
+      });
+    });
+  }
+
+  function computePcaBounds(data) {
+    const exits = (data.pca && data.pca.exits) || [];
+    const routes = (data.pca && data.pca.routes) || [];
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const p of exits) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    for (const r of routes) {
+      if (r.x < minX) minX = r.x;
+      if (r.x > maxX) maxX = r.x;
+      if (r.y < minY) minY = r.y;
+      if (r.y > maxY) maxY = r.y;
+    }
+    if (!isFinite(minX)) { minX = -0.5; maxX = 0.5; minY = -0.5; maxY = 0.5; }
+    const padX = Math.max(0.06, (maxX - minX) * 0.08);
+    const padY = Math.max(0.06, (maxY - minY) * 0.10);
+    state.pcaBounds = { minX: minX - padX, maxX: maxX + padX, minY: minY - padY, maxY: maxY + padY };
+  }
+
+  function worldToScreen(wx, wy, w, h) {
+    const padL = 42, padR = 18, padT = 18, padB = 30;
+    const pw = Math.max(10, w - padL - padR);
+    const ph = Math.max(10, h - padT - padB);
+    const b = state.pcaBounds;
+    const cx = (b.minX + b.maxX) * 0.5 + state.pcaView.panX;
+    const cy = (b.minY + b.maxY) * 0.5 + state.pcaView.panY;
+    const spanX = (b.maxX - b.minX) / state.pcaView.zoom;
+    const spanY = (b.maxY - b.minY) / state.pcaView.zoom;
+    const sx = padL + ((wx - (cx - spanX * 0.5)) / spanX) * pw;
+    const sy = padT + (1 - (wy - (cy - spanY * 0.5)) / spanY) * ph;
+    return [sx, sy];
+  }
+
+  function drawStar(ctx, cx, cy, spikes, outerR, innerR) {
+    let rot = (Math.PI / 2) * 3;
+    const step = Math.PI / spikes;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - outerR);
+    for (let i = 0; i < spikes; i++) {
+      ctx.lineTo(cx + Math.cos(rot) * outerR, cy + Math.sin(rot) * outerR);
+      rot += step;
+      ctx.lineTo(cx + Math.cos(rot) * innerR, cy + Math.sin(rot) * innerR);
+      rot += step;
+    }
+    ctx.closePath();
+  }
+
+  function drawPca() {
+    const canvas = document.getElementById("pcaCanvas");
+    if (!canvas || !state.dashboard || !state.dashboard.pca) return;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(200, Math.floor(rect.width));
+    const h = Math.max(200, Math.floor(rect.height));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+      canvas.width = w * dpr;
+      canvas.height = h * dpr;
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const padL = 42, padR = 18, padT = 18, padB = 30;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+
+    // Subtle grid
+    ctx.strokeStyle = "#e2e8f0";
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const gx = padL + (pw * i) / 4;
+      const gy = padT + (ph * i) / 4;
+      ctx.beginPath(); ctx.moveTo(gx, padT); ctx.lineTo(gx, padT + ph); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(padL + pw, gy); ctx.stroke();
+    }
+
+    // Origin dashed axes
+    const [ox, oy] = worldToScreen(0, 0, w, h);
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = "#94a3b8";
+    if (ox >= padL && ox <= padL + pw) {
+      ctx.beginPath(); ctx.moveTo(ox, padT); ctx.lineTo(ox, padT + ph); ctx.stroke();
+    }
+    if (oy >= padT && oy <= padT + ph) {
+      ctx.beginPath(); ctx.moveTo(padL, oy); ctx.lineTo(padL + pw, oy); ctx.stroke();
+    }
+    ctx.restore();
+
+    // Axis labels
+    const evr = state.dashboard.pca.explained_variance_ratio || [0, 0];
+    ctx.fillStyle = "#64748b";
+    ctx.font = "11px " + getComputedStyle(document.body).fontFamily;
+    ctx.textAlign = "right";
+    ctx.fillText(`PC1 (${((evr[0] || 0) * 100).toFixed(1)}%)`, w - padR, h - 9);
+    ctx.save();
+    ctx.translate(13, padT + 6);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = "right";
+    ctx.fillText(`PC2 (${((evr[1] || 0) * 100).toFixed(1)}%)`, 0, 0);
+    ctx.restore();
+
+    // Clip plot region
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, pw, ph);
+    ctx.clip();
+
+    const exits = state.dashboard.pca.exits || [];
+    // Pass 1: STREET_EXIT subtle cloud
+    if (state.visibleCats.has("STREET_EXIT")) {
+      ctx.fillStyle = "rgba(14, 165, 233, 0.36)";
+      for (const p of exits) {
+        if (p.cat !== "STREET_EXIT") continue;
+        const [sx, sy] = worldToScreen(p.x, p.y, w, h);
+        ctx.beginPath();
+        ctx.arc(sx, sy, 2.7, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Pass 2: Non-street classes crisp foreground markers
+    for (const p of exits) {
+      if (p.cat === "STREET_EXIT" || !state.visibleCats.has(p.cat)) continue;
+      const m = CAT_META[p.cat] || { color: "#64748b" };
+      const [sx, sy] = worldToScreen(p.x, p.y, w, h);
+      ctx.beginPath();
+      ctx.arc(sx, sy, 4.3, 0, Math.PI * 2);
+      ctx.fillStyle = m.color;
+      ctx.fill();
+      ctx.lineWidth = 1.1;
+      ctx.strokeStyle = "rgba(255,255,255,0.88)";
+      ctx.stroke();
+    }
+
+    // Category centroid halos (for non-street visible classes)
+    const centroids = state.dashboard.pca.centroids || {};
+    for (const k of CAT_KEYS) {
+      if (k === "STREET_EXIT" || !state.visibleCats.has(k) || !centroids[k]) continue;
+      const c = centroids[k];
+      const [cx, cy] = worldToScreen(c.x, c.y, w, h);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, 10, 0, Math.PI * 2);
+      ctx.strokeStyle = CAT_META[k].color;
+      ctx.lineWidth = 1.3;
+      ctx.setLineDash([2, 2]);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Pass 3: Judged routes star markers
+    const routes = state.dashboard.pca.routes || [];
+    if (state.visibleCats.has("JUDGED_ROUTE")) {
+      for (const r of routes) {
+        const [sx, sy] = worldToScreen(r.x, r.y, w, h);
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(sx, sy, 12, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(236, 72, 153, 0.16)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(236, 72, 153, 0.55)";
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+        drawStar(ctx, sx, sy, 5, 8.2, 3.8);
+        ctx.fillStyle = "#ec4899";
+        ctx.fill();
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = "#ffffff";
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // Pass 4: Similarity Lab live query diamonds
+    for (const [label, pt, color] of [
+      ["A", state.labPoints.a, "#0f172a"],
+      ["B", state.labPoints.b, "#0284c7"],
+    ]) {
+      if (!pt) continue;
+      const [sx, sy] = worldToScreen(pt.x, pt.y, w, h);
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - 7);
+      ctx.lineTo(sx + 7, sy);
+      ctx.lineTo(sx, sy + 7);
+      ctx.lineTo(sx - 7, sy);
+      ctx.closePath();
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = "#ffffff";
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.font = "bold 10px " + getComputedStyle(document.body).fontFamily;
+      ctx.textAlign = "left";
+      ctx.fillText(`实验 ${label}`, sx + 9, sy + 3);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function renderEmbedQuality(data) {
+    const qmap = (data.embedding && data.embedding.quality_by_category) || {};
+    const el = document.getElementById("embedQualityStrip");
+    let html = "";
+    for (const k of CAT_KEYS) {
+      const q = qmap[k];
+      if (!q) continue;
+      const m = CAT_META[k];
+      const margin = Number(q.separation_margin || 0);
+      const marginSign = margin >= 0 ? "+" : "";
+      const accPct = Math.round(Number(q.nearest_centroid_acc || 0) * 100);
+      const mColor = margin >= 0 ? "var(--ok)" : "var(--danger)";
+      html += `<div class="q-tile">
+        <div class="q-tile-top">
+          <span style="display:inline-flex;align-items:center;gap:5px;">
+            <span class="chip-dot" style="background:${m.color};"></span>${m.label}
+          </span>
+          <span style="color:${mColor};">${marginSign}${margin.toFixed(2)}</span>
+        </div>
+        <div class="q-tile-val">类内 ${(q.intra_centroid_sim || 0).toFixed(2)} · 质心准确 ${accPct}%</div>
+      </div>`;
+    }
+    el.innerHTML = html;
+  }
+
+  function setupPcaInteractions() {
+    const canvas = document.getElementById("pcaCanvas");
+    const tooltip = document.getElementById("pcaTooltip");
+
+    canvas.addEventListener("mousemove", (e) => {
+      if (!state.dashboard || !state.dashboard.pca) return;
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+
+      if (state.dragging && state.dragStart) {
+        const b = state.pcaBounds;
+        const padL = 42, padR = 18, padT = 18, padB = 30;
+        const pw = Math.max(10, rect.width - padL - padR);
+        const ph = Math.max(10, rect.height - padT - padB);
+        const spanX = (b.maxX - b.minX) / state.pcaView.zoom;
+        const spanY = (b.maxY - b.minY) / state.pcaView.zoom;
+        state.pcaView.panX = state.dragStart.panX - ((mx - state.dragStart.x) / pw) * spanX;
+        state.pcaView.panY = state.dragStart.panY + ((my - state.dragStart.y) / ph) * spanY;
+        drawPca();
+        tooltip.style.display = "none";
+        return;
+      }
+
+      let best = null;
+      let bestDist = 11;
+
+      if (state.visibleCats.has("JUDGED_ROUTE")) {
+        for (const r of (state.dashboard.pca.routes || [])) {
+          const [sx, sy] = worldToScreen(r.x, r.y, rect.width, rect.height);
+          const d = Math.hypot(mx - sx, my - sy);
+          if (d < bestDist + 2) {
+            bestDist = d - 2;
+            best = { type: "route", item: r, sx, sy };
+          }
+        }
+      }
+
+      const exits = state.dashboard.pca.exits || [];
+      for (const p of exits) {
+        if (!state.visibleCats.has(p.cat)) continue;
+        const [sx, sy] = worldToScreen(p.x, p.y, rect.width, rect.height);
+        const d = Math.hypot(mx - sx, my - sy);
+        const bias = p.cat === "STREET_EXIT" ? 1.5 : 0;
+        if (d + bias < bestDist) {
+          bestDist = d + bias;
+          best = { type: "exit", item: p, sx, sy };
+        }
+      }
+
+      if (!best) {
+        tooltip.style.display = "none";
+        return;
+      }
+
+      if (best.type === "route") {
+        const r = best.item;
+        tooltip.innerHTML =
+          `<div class="tt-title">★ 已判路线 · ${esc(r.fp)}</div>` +
+          `<div class="tt-dest">${esc(r.summary)}</div>` +
+          `<div class="tt-meta">通过 ${r.approved} · 驳回 ${r.rejected} · 命中 ${r.hits} · ${esc(r.model)}<br>PCA (${r.x}, ${r.y})</div>`;
+      } else {
+        const p = best.item;
+        const m = CAT_META[p.cat] || { label: p.cat };
+        tooltip.innerHTML =
+          `<div class="tt-title">${esc(p.st || p.k)} · ${esc(p.code)}</div>` +
+          `<div class="tt-dest">${esc(p.dest || "—")}</div>` +
+          `<div class="tt-meta">${esc(m.label)} (${esc(p.cat)}) · 置信度 ${Number(p.conf).toFixed(2)}<br>PCA (${p.x}, ${p.y})</div>`;
+      }
+
+      tooltip.style.display = "block";
+      const tw = tooltip.offsetWidth || 220;
+      const th = tooltip.offsetHeight || 70;
+      const left = Math.min(rect.width - tw - 8, Math.max(8, best.sx + 12));
+      const top = best.sy - th - 10 > 6 ? best.sy - th - 10 : Math.min(rect.height - th - 8, best.sy + 14);
+      tooltip.style.left = `${left}px`;
+      tooltip.style.top = `${top}px`;
+    });
+
+    canvas.addEventListener("mouseleave", () => {
+      state.dragging = false;
+      tooltip.style.display = "none";
+    });
+    canvas.addEventListener("mousedown", (e) => {
+      const rect = canvas.getBoundingClientRect();
+      state.dragging = true;
+      state.dragStart = {
+        x: e.clientX - rect.left,
+        y: e.clientY - rect.top,
+        panX: state.pcaView.panX,
+        panY: state.pcaView.panY,
+      };
+    });
+    window.addEventListener("mouseup", () => { state.dragging = false; });
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.22 : 1 / 1.22;
+      state.pcaView.zoom = Math.max(0.7, Math.min(12.0, state.pcaView.zoom * factor));
+      drawPca();
+    }, { passive: false });
+
+    document.getElementById("pcaZoomInBtn").addEventListener("click", () => {
+      state.pcaView.zoom = Math.min(12.0, state.pcaView.zoom * 1.35);
+      drawPca();
+    });
+    document.getElementById("pcaZoomOutBtn").addEventListener("click", () => {
+      state.pcaView.zoom = Math.max(0.7, state.pcaView.zoom / 1.35);
+      drawPca();
+    });
+    document.getElementById("pcaResetBtn").addEventListener("click", () => {
+      state.pcaView = { zoom: 1.0, panX: 0.0, panY: 0.0 };
+      state.visibleCats = new Set([...CAT_KEYS, "JUDGED_ROUTE"]);
+      if (state.dashboard) renderPcaLegend(state.dashboard);
+      drawPca();
+    });
+    document.getElementById("pcaNonStreetOnlyBtn").addEventListener("click", () => {
+      const onlyNon = !state.visibleCats.has("STREET_EXIT") && state.visibleCats.size >= 5;
+      if (onlyNon) {
+        state.visibleCats = new Set([...CAT_KEYS, "JUDGED_ROUTE"]);
+      } else {
+        state.visibleCats = new Set(CAT_KEYS.filter((k) => k !== "STREET_EXIT").concat(["JUDGED_ROUTE"]));
+      }
+      if (state.dashboard) renderPcaLegend(state.dashboard);
+      drawPca();
+    });
+    window.addEventListener("resize", drawPca);
+  }
+
+  /* ==================== Live Similarity Lab ==================== */
+  async function runSimilarityLab() {
+    const textA = document.getElementById("labTextA").value.trim();
+    const textB = document.getElementById("labTextB").value.trim();
+    if (!textA && !textB) return;
+
+    const btn = document.getElementById("labRunBtn");
+    btn.disabled = true;
+    try {
+      const resp = await fetch("./api/dashboard/similarity", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text_a: textA, text_b: textB, top_k: 8 }),
+      });
+      const res = await resp.json();
+      if (!resp.ok || !res.ok) throw new Error(res.error || `HTTP ${resp.status}`);
+
+      document.getElementById("labLatencyBadge").textContent = `${Number(res.latency_ms).toFixed(2)} ms`;
+      const sumBox = document.getElementById("labResultSummary");
+      sumBox.style.display = "block";
+
+      const pairRow = document.getElementById("labPairRow");
+      const track = document.getElementById("labSimTrack");
+      if (res.cosine_similarity != null) {
+        pairRow.style.display = "flex";
+        track.style.display = "block";
+        const sim = Number(res.cosine_similarity);
+        const thresh = Number(res.semantic_threshold || 0.93);
+        const elVal = document.getElementById("labCosineVal");
+        elVal.textContent = sim.toFixed(4);
+        elVal.style.color = sim >= thresh ? "var(--ok)" : (sim >= 0.55 ? "var(--accent)" : "var(--ink)");
+        document.getElementById("labSubCosines").innerHTML =
+          `128D 文本: <strong>${Number(res.text_cosine).toFixed(4)}</strong><br>` +
+          `64D 结构: <strong>${Number(res.struct_cosine).toFixed(4)}</strong> · ${sim >= thresh ? "达到缓存复用阈值" : "未达复用阈值 (0.93)"}`;
+        const pct = Math.max(0, Math.min(100, sim * 100));
+        document.getElementById("labSimFill").style.width = `${pct.toFixed(1)}%`;
+        document.getElementById("labSimThresh").style.left = `${(thresh * 100).toFixed(1)}%`;
+      } else {
+        pairRow.style.display = "none";
+        track.style.display = "none";
+      }
+
+      const cueBox = document.getElementById("labCuesBox");
+      const cueHtml = (prefix, cues) => {
+        if (!cues || !cues.length) return `<span class="cue-tag neutral">${prefix}: 无特殊结构标签</span>`;
+        return cues.map((c) => {
+          const cls = (c === "PLATFORM_HALL" || c === "NON_EXIT_SIGN") ? "warn"
+            : (c === "TRANSFER_CORRIDOR" || c === "CONCOURSE") ? "amber" : "";
+          return `<span class="cue-tag ${cls}">${prefix}:${esc(c)}</span>`;
+        }).join("");
+      };
+      let ch = cueHtml("A", res.cues_a);
+      if (res.text_b) ch += cueHtml("B", res.cues_b);
+      cueBox.innerHTML = ch;
+
+      // Nearest exits
+      const exList = res.nearest_exits || [];
+      document.getElementById("labNnExitsCount").textContent = `Top ${exList.length}`;
+      document.getElementById("labNnExits").innerHTML = exList.length
+        ? exList.map((it) => `
+            <div class="nn-item">
+              <span class="nn-score">${Number(it.similarity).toFixed(3)}</span>
+              <div class="nn-main">
+                <div class="nn-name">${esc(it.station_name || it.exit_key)} <span class="mono" style="color:var(--muted);">${esc(it.exit_code)}</span></div>
+                <div class="nn-dest" title="${esc(it.destination)}">${esc(it.destination || "—")}</div>
+              </div>
+              <div>${catBadgeHtml(it.category)}</div>
+            </div>`).join("")
+        : `<div class="empty-state">未找到匹配出入口</div>`;
+
+      // Nearest cached routes
+      const rtList = res.nearest_routes || [];
+      document.getElementById("labNnRoutesCount").textContent = `Top ${rtList.length}`;
+      document.getElementById("labNnRoutes").innerHTML = rtList.length
+        ? rtList.map((rt) => `
+            <div class="nn-item">
+              <span class="nn-score">${Number(rt.similarity).toFixed(3)}</span>
+              <div class="nn-main">
+                <div class="nn-name">${esc(rt.route_summary)}</div>
+                <div class="nn-dest mono">${esc(rt.fingerprint_prefix)} · ${esc(rt.model)} · 命中 ${rt.hit_count}</div>
+              </div>
+              <span class="badge ${rt.rejected_count > 0 ? "badge-danger" : "badge-ok"}">${rt.approved_count}通/${rt.rejected_count}驳</span>
+            </div>`).join("")
+        : `<div class="empty-state">暂无已缓存路线向量</div>`;
+
+      // Overlay query points onto PCA canvas
+      state.labPoints = { a: res.pca_point_a || null, b: res.pca_point_b || null };
+      drawPca();
+    } catch (err) {
+      document.getElementById("labLatencyBadge").textContent = "请求失败";
+      console.error("Similarity lab error:", err);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  /* ==================== Recent Judged Routes ==================== */
+  function renderRecentRoutes(data) {
+    const routes = data.recent_routes || [];
+    document.getElementById("routesCountBadge").textContent = `${routes.length} 条`;
+    const body = document.getElementById("recentRoutesBody");
+    if (!routes.length) {
+      body.innerHTML = `<tr><td colspan="7"><div class="empty-state" style="margin:10px;">暂无已判路线记录，待导航发起 AI 裁判请求后自动实时呈现。</div></td></tr>`;
+      return;
+    }
+    body.innerHTML = routes.map((r) => {
+      const reasons = (r.rejected || []).map((x) => `<div>• 方案#${x.index}: ${esc(x.reason_zh || x.reason_en || "已驳回")}</div>`).join("");
+      const flags = (r.flagged_non_exits || []).map((f) =>
+        `<span class="badge badge-danger" style="margin-right:4px;margin-top:3px;">拦截 ${esc(f.exit_code)} (${esc((CAT_META[f.category] || {}).label || f.category)})</span>`
+      ).join("");
+      const detail = (reasons || `<span style="color:var(--muted);">全部候选方案合理通过</span>`) + (flags ? `<div style="margin-top:3px;">${flags}</div>` : "");
+      return `<tr>
+        <td class="mono" style="color:var(--muted);">${esc(r.fingerprint_prefix)}</td>
+        <td style="font-weight:600;color:var(--ink);">${esc(r.route_summary)}</td>
+        <td>
+          <span class="badge badge-ok">通过 ${r.approved_count}</span>
+          ${r.rejected_count > 0 ? `<span class="badge badge-danger" style="margin-left:4px;">驳回 ${r.rejected_count}</span>` : ""}
+        </td>
+        <td style="max-width:420px;">${detail}</td>
+        <td class="num"><strong>${r.hit_count}</strong> 次</td>
+        <td class="mono" style="font-size:11.5px;">${esc(r.model || "—")}</td>
+        <td class="mono num" style="font-size:11.5px;color:var(--muted);">${fmtTime(r.last_hit_at)}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  /* ==================== 1,213 Exits Table ==================== */
+  function renderExitsFilters(data) {
+    const ec = data.exit_categories || {};
+    const counts = ec.counts || {};
+    const box = document.getElementById("exitsCategoryFilters");
+    const defs = [
+      { key: "ALL", label: "全部", count: ec.total || 0, color: null },
+      { key: "NON_STREET", label: "仅非街口", count: ec.non_street_count || 0, color: "#ef4444" },
+      ...CAT_KEYS.map((k) => ({ key: k, label: CAT_META[k].label, count: counts[k] || 0, color: CAT_META[k].color })),
+    ];
+    box.innerHTML = defs.map((d) => {
+      const act = state.exitsFilter.category === d.key ? "active" : "";
+      const dot = d.color ? `<span class="chip-dot" style="background:${d.color};"></span>` : "";
+      return `<button type="button" class="chip ${act}" data-ecat="${d.key}">${dot}<span>${d.label}</span><span class="chip-count num">${d.count}</span></button>`;
+    }).join("");
+
+    box.querySelectorAll(".chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.exitsFilter.category = btn.getAttribute("data-ecat");
+        state.exitsFilter.offset = 0;
+        renderExitsFilters(state.dashboard);
+        loadExits(false);
+      });
+    });
+  }
+
+  async function loadExits(append) {
+    const f = state.exitsFilter;
+    const params = new URLSearchParams({
+      category: f.category === "ALL" ? "" : f.category,
+      q: f.q,
+      limit: String(f.limit),
+      offset: String(f.offset),
+    });
+    try {
+      const resp = await fetch(`./api/dashboard/exits?${params.toString()}`, { cache: "no-store" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      f.totalMatched = Number(data.total_matched || 0);
+      f.totalAll = Number(data.total_all || 0);
+      f.items = append ? f.items.concat(data.items || []) : (data.items || []);
+      renderExitsTable();
+    } catch (err) {
+      console.error("Exits query error:", err);
+    }
+  }
+
+  function renderExitsTable() {
+    const f = state.exitsFilter;
+    document.getElementById("exitsMatchedBadge").textContent = `${f.totalMatched.toLocaleString()} / ${f.totalAll.toLocaleString()}`;
+    document.getElementById("exitsPageInfo").textContent = `已展示 ${f.items.length} / 匹配 ${f.totalMatched}`;
+
+    const body = document.getElementById("exitsTableBody");
+    if (!f.items.length) {
+      body.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px;">未匹配到符合条件的出入口</td></tr>`;
+    } else {
+      body.innerHTML = f.items.map((it) => {
+        const score = Number(it.posterior_score || 0);
+        const barColor = score >= 0.7 ? "#10b981" : (score >= 0.3 ? "#f59e0b" : "#ef4444");
+        const stEn = it.station_en ? `<div style="font-size:10.5px;color:var(--muted);">${esc(it.station_en)}</div>` : "";
+        const rejTag = it.judge_reject_count > 0 ? `<span class="badge badge-danger" style="margin-left:4px;">AI拦${it.judge_reject_count}</span>` : "";
+        return `<tr>
+          <td>
+            <div style="font-weight:600;color:var(--ink);">${esc(it.station_name || it.exit_key)} <span class="badge badge-slate mono">${esc(it.exit_code)}</span></div>
+            ${stEn}
+          </td>
+          <td>${catBadgeHtml(it.category)}</td>
+          <td style="max-width:260px;word-break:break-word;">${esc(it.destination || "—")}</td>
+          <td class="num mono">${(Number(it.confidence || 0) * 100).toFixed(0)}%</td>
+          <td class="num">
+            <div class="post-wrap">
+              <div class="post-bar"><span style="width:${Math.round(score * 100)}%;background:${barColor};"></span></div>
+              <span class="mono">${score.toFixed(2)}</span>
+              ${rejTag}
+            </div>
+          </td>
+          <td style="color:var(--muted);font-size:11.5px;">${esc(it.reason_zh || "—")}</td>
+        </tr>`;
+      }).join("");
+    }
+
+    const moreWrap = document.getElementById("exitsMoreWrap");
+    moreWrap.style.display = f.items.length < f.totalMatched ? "block" : "none";
+  }
+
+  /* ==================== ML Optimizer Panel ==================== */
+  function renderMlPanel(data) {
+    const ml = data.ml || {};
+    document.getElementById("mlSgdBadge").textContent = `SGD ${ml.sgd_updates || 0} 次更新`;
+
+    // 9-dim SGD diverging bars
+    const weights = ml.sgd_weights || [];
+    const maxAbs = Math.max(1.5, ...weights.map((w) => Math.abs(Number(w.weight || 0))));
+    document.getElementById("sgdWeightsChart").innerHTML = weights.map((w) => {
+      const val = Number(w.weight || 0);
+      const pct = Math.min(50, (Math.abs(val) / maxAbs) * 50);
+      const left = val >= 0 ? 50 : (50 - pct);
+      const color = val >= 0 ? "#10b981" : "#ef4444";
+      const sign = val >= 0 ? "+" : "";
+      const delta = Number(w.delta || 0);
+      const deltaStr = Math.abs(delta) >= 0.001 ? ` (${delta > 0 ? "+" : ""}${delta.toFixed(3)})` : "";
+      return `<div class="sgd-row" title="${esc(w.label_en)} · 默认 ${Number(w.default_weight).toFixed(2)}${deltaStr}">
+        <div class="sgd-name">${esc(w.label_zh)}</div>
+        <div class="sgd-track">
+          <div class="sgd-zero"></div>
+          <div class="sgd-bar" style="left:${left.toFixed(2)}%;width:${Math.max(1.2, pct).toFixed(2)}%;background:${color};"></div>
+        </div>
+        <div class="sgd-val" style="color:${color};">${sign}${val.toFixed(3)}</div>
+      </div>`;
+    }).join("");
+
+    const edges = ml.top_penalized_edges || [];
+    const bridges = ml.verified_bridges || [];
+    const transfers = ml.learned_transfers || [];
+    document.getElementById("tabCntEdges").textContent = `(${ml.quarantined_count || 0}/${edges.length})`;
+    document.getElementById("tabCntBridges").textContent = `(${bridges.length})`;
+    document.getElementById("tabCntTransfers").textContent = `(${transfers.length})`;
+
+    // Tab 1: Penalized / Quarantined Edges
+    document.getElementById("mlTabEdges").innerHTML = edges.length
+      ? `<div class="table-scroll" style="max-height:220px;"><table>
+          <thead><tr><th>边 ID</th><th>状态 / 倍率</th><th>卡滞 / 观测</th><th>失败率</th></tr></thead>
+          <tbody>${edges.slice(0, 15).map((e) => `<tr>
+            <td class="mono">#${e.edge_id}</td>
+            <td class="num">${e.quarantined ? `<span class="badge badge-danger">已隔离 ×${e.penalty}</span>` : `<span class="badge badge-slate">×${e.penalty}</span>`}</td>
+            <td class="num">${e.stuck_count} / ${e.obs_count}</td>
+            <td class="num mono">${(e.fail_prob * 100).toFixed(1)}%</td>
+          </tr>`).join("")}</tbody>
+        </table></div>`
+      : `<div class="empty-state">尚无路网边卡滞或惩罚遥测，当前采用初始先验权重运行。</div>`;
+
+    // Tab 2: Learned Bridges
+    document.getElementById("mlTabBridges").innerHTML = bridges.length
+      ? `<div class="table-scroll" style="max-height:220px;"><table>
+          <thead><tr><th>节点对</th><th>模式</th><th>长度 / 坡度</th><th>实测通过</th></tr></thead>
+          <tbody>${bridges.map((b) => `<tr>
+            <td class="mono">${b.from_node} ↔ ${b.to_node}</td>
+            <td><span class="badge badge-blue">${esc(b.mode)}</span></td>
+            <td class="num">${b.length_m}m · ${(b.max_grade * 100).toFixed(0)}%</td>
+            <td class="num"><strong>${b.passes}</strong> 次</td>
+          </tr>`).join("")}</tbody>
+        </table></div>`
+      : `<div class="empty-state">暂未挖掘出已验证的微断口桥（候选簇：${ml.candidate_gap_clusters || 0} 个；需 ≥3 次平滑实测通过安全门禁）。</div>`;
+
+    // Tab 3: Empirical Transfers
+    document.getElementById("mlTabTransfers").innerHTML = transfers.length
+      ? `<div class="table-scroll" style="max-height:220px;"><table>
+          <thead><tr><th>换乘站对</th><th>EWMA 耗时</th><th>范围</th><th>样本数</th></tr></thead>
+          <tbody>${transfers.map((t) => `<tr>
+            <td class="mono" style="font-size:11px;">${esc(t.pair_key)}</td>
+            <td class="num"><strong>${t.ewma_sec}s</strong></td>
+            <td class="num" style="color:var(--muted);">${t.min_sec}–${t.max_sec}s</td>
+            <td class="num">${t.sample_count}</td>
+          </tr>`).join("")}</tbody>
+        </table></div>`
+      : `<div class="empty-state">尚无实测站内换乘耗时样本，待导航客户端上报后自动收敛 EWMA。</div>`;
+  }
+
+  /* ==================== Event Wiring & Init ==================== */
+  function setupEvents() {
+    setupPcaInteractions();
+
+    document.getElementById("manualRefreshBtn").addEventListener("click", () => {
+      loadDashboard();
+      loadExits(false);
+    });
+
+    const autoChk = document.getElementById("autoRefreshToggle");
+    function resetAutoTimer() {
+      if (state.refreshTimer) clearInterval(state.refreshTimer);
+      state.refreshTimer = null;
+      if (autoChk.checked) {
+        state.refreshTimer = setInterval(loadDashboard, 10000);
+      }
+    }
+    autoChk.addEventListener("change", resetAutoTimer);
+    resetAutoTimer();
+
+    document.getElementById("labForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      runSimilarityLab();
+    });
+    document.getElementById("labPresets").querySelectorAll(".preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.getElementById("labTextA").value = btn.getAttribute("data-a") || "";
+        document.getElementById("labTextB").value = btn.getAttribute("data-b") || "";
+        runSimilarityLab();
+      });
+    });
+
+    let searchTimer = null;
+    document.getElementById("exitsSearchInput").addEventListener("input", (e) => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        state.exitsFilter.q = e.target.value.trim();
+        state.exitsFilter.offset = 0;
+        loadExits(false);
+      }, 220);
+    });
+
+    document.getElementById("exitsLoadMoreBtn").addEventListener("click", () => {
+      state.exitsFilter.offset = state.exitsFilter.items.length;
+      loadExits(true);
+    });
+
+    document.getElementById("mlSubtabs").querySelectorAll(".subtab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const t = btn.getAttribute("data-tab");
+        state.activeMlTab = t;
+        document.getElementById("mlSubtabs").querySelectorAll(".subtab").forEach((b) =>
+          b.classList.toggle("active", b === btn)
+        );
+        document.getElementById("mlTabEdges").style.display = t === "edges" ? "block" : "none";
+        document.getElementById("mlTabBridges").style.display = t === "bridges" ? "block" : "none";
+        document.getElementById("mlTabTransfers").style.display = t === "transfers" ? "block" : "none";
+      });
+    });
+  }
+
+  setupEvents();
+  loadDashboard();
+  loadExits(false);
+})();
+</script>
+</body>
+</html>

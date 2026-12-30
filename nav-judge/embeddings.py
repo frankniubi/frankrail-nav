@@ -14,9 +14,10 @@ from __future__ import annotations
 import array
 import hashlib
 import math
+import operator
 import re
 import unicodedata
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 LOCAL_TEXT_DIM = 128
 LOCAL_STRUCT_DIM = 64
@@ -339,14 +340,145 @@ def cosine_similarity(a: Iterable[float], b: Iterable[float]) -> float:
     vb = b if isinstance(b, (list, tuple, array.array)) else list(b)
     if len(va) != len(vb) or not va:
         return 0.0
-    dot = 0.0
-    na = 0.0
-    nb = 0.0
-    for x, y in zip(va, vb):
-        dot += x * y
-        na += x * x
-        nb += y * y
+    mul = operator.mul
+    dot = sum(map(mul, va, vb))
+    na = sum(map(mul, va, va))
+    nb = sum(map(mul, vb, vb))
     denom = math.sqrt(na * nb)
     if denom <= 1e-12:
         return 0.0
     return dot / denom
+
+
+def describe_embedding_cues(
+    text: str,
+    *,
+    exit_code: str = "",
+    exit_kind: str = "",
+) -> list[str]:
+    """Returns active structural cue labels triggered by the 64-dim structural encoder."""
+    norm = normalize_text(text)
+    cues: list[str] = []
+    for name, terms in _CAT_CUES:
+        if any(t in norm for t in terms):
+            cues.append(name)
+    code_u = (exit_code or "").strip().upper()
+    if code_u == "MAIN":
+        cues.append("CODE_MAIN")
+    elif code_u.startswith("ENTRY_"):
+        cues.append("CODE_ENTRY")
+    elif re.fullmatch(r"E[0-9]{1,2}", code_u):
+        cues.append("CODE_E_NUM")
+    elif re.fullmatch(r"[A-Z][0-9]{1,2}", code_u):
+        cues.append("CODE_ALPHA_NUM")
+    if "|" in (text or "") or "·" in (text or ""):
+        cues.append("DUAL_CLAUSE_SEP")
+    ek = normalize_text(exit_kind)
+    if "transfer" in ek:
+        cues.append("KIND_TRANSFER")
+    if "notice" in ek or "platform_guide" in ek:
+        cues.append("KIND_NOTICE_OR_GUIDE")
+    if "direct_platform" in ek:
+        cues.append("KIND_DIRECT_SURFACE")
+    if "street_exit" in ek:
+        cues.append("KIND_STREET_EXIT")
+    return cues
+
+
+def compute_pca_2d(
+    vectors: Sequence[Sequence[float]],
+    *,
+    n_iters: int = 16,
+) -> dict[str, Any]:
+    """Pure-Python 2-component PCA via deflated power iteration on centered vectors.
+
+    Returns mean vector, PC1/PC2 unit basis vectors, explained variance ratios,
+    and 2D projected coordinates for every input vector.
+    """
+    n = len(vectors)
+    if n == 0:
+        return {
+            "mean": [],
+            "pc1": [],
+            "pc2": [],
+            "explained_variance_ratio": [0.0, 0.0],
+            "coords": [],
+        }
+    d = len(vectors[0])
+    if n == 1 or d == 0:
+        return {
+            "mean": [float(x) for x in vectors[0]],
+            "pc1": [1.0] + [0.0] * max(0, d - 1),
+            "pc2": ([0.0, 1.0] + [0.0] * max(0, d - 2)) if d >= 2 else [0.0] * d,
+            "explained_variance_ratio": [0.0, 0.0],
+            "coords": [(0.0, 0.0)],
+        }
+
+    inv_n = 1.0 / n
+    cols_raw = list(zip(*vectors))
+    mean = [sum(col) * inv_n for col in cols_raw]
+    cols = [[float(x) - m for x in col] for col, m in zip(cols_raw, mean)]
+    rows = list(zip(*cols))
+    mul = operator.mul
+
+    def _power_iter(ortho_to: Optional[list[float]] = None) -> tuple[list[float], float]:
+        u = [math.sin((j + 1) * 1.618033988749895) for j in range(d)]
+        if ortho_to is not None:
+            proj = sum(map(mul, u, ortho_to))
+            u = [a - proj * b for a, b in zip(u, ortho_to)]
+        norm = math.sqrt(sum(map(mul, u, u))) or 1.0
+        u = [x / norm for x in u]
+        ev = 0.0
+        for _ in range(n_iters):
+            z = [sum(map(mul, r, u)) for r in rows]
+            w = [sum(map(mul, c, z)) for c in cols]
+            if ortho_to is not None:
+                proj = sum(map(mul, w, ortho_to))
+                w = [a - proj * b for a, b in zip(w, ortho_to)]
+            ev = math.sqrt(sum(map(mul, w, w)))
+            if ev <= 1e-12:
+                break
+            inv = 1.0 / ev
+            u = [x * inv for x in w]
+        # Deterministic sign convention (largest-magnitude component positive)
+        max_idx = max(range(d), key=lambda i: abs(u[i]))
+        if u[max_idx] < 0.0:
+            u = [-x for x in u]
+        return u, ev * inv_n
+
+    pc1, var1 = _power_iter(None)
+    pc2, var2 = _power_iter(pc1)
+    tot_var = sum(sum(map(mul, c, c)) for c in cols) * inv_n
+    if tot_var > 1e-12:
+        evr = [round(var1 / tot_var, 4), round(var2 / tot_var, 4)]
+    else:
+        evr = [0.0, 0.0]
+
+    coords = [
+        (round(sum(map(mul, r, pc1)), 4), round(sum(map(mul, r, pc2)), 4))
+        for r in rows
+    ]
+    return {
+        "mean": mean,
+        "pc1": pc1,
+        "pc2": pc2,
+        "explained_variance_ratio": evr,
+        "coords": coords,
+    }
+
+
+def project_vector_2d(
+    vec: Sequence[float],
+    mean: Sequence[float],
+    pc1: Sequence[float],
+    pc2: Sequence[float],
+) -> tuple[float, float]:
+    """Projects an arbitrary 192-dim vector onto a precomputed 2D PCA plane."""
+    if not mean or len(vec) != len(mean):
+        return (0.0, 0.0)
+    mul = operator.mul
+    centered = [float(v) - float(m) for v, m in zip(vec, mean)]
+    return (
+        round(sum(map(mul, centered, pc1)), 4),
+        round(sum(map(mul, centered, pc2)), 4),
+    )

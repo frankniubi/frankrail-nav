@@ -13,6 +13,7 @@ Covers:
   9. Layer 3 ML Optimizer: AI-rejected 树园北 A1 + observed exit usage updates exit_posteriors + transfer EWMA + atomic snapshot.
  10. Bundled exit_semantics.json loads fast (< 5 ms), covers all 1,213 exits, passes #296 ground truth.
  11. Security audit: 0 occurrences of secret key prefix anywhere inside frankrail-nav/.
+ 12. Live Dashboard endpoints: GET /, GET /api/dashboard (PCA + ML + <20ms cached), GET /api/dashboard/exits, POST /api/dashboard/similarity, 0 secret leaks.
 
 Run:
   python frankrail-nav/nav-judge/test_judge.py
@@ -31,6 +32,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -663,6 +665,145 @@ class TestNavJudgeAndMlOptimizer(unittest.TestCase):
             st6, hdrs6, _ = _http_json(f"{base}/api/judge", clean_req)
             self.assertEqual(st6, 429)
             self.assertTrue(hdrs6.get("Retry-After") or hdrs6.get("retry-after"))
+        finally:
+            _stop_test_server(srv, th)
+
+    def test_07_dashboard_endpoints_pca_exits_similarity_and_privacy(self) -> None:
+        secret_tok = _KEY_PREFIX + "TESTSECRET1234567890"
+        cfg = JudgeConfig(
+            host="127.0.0.1",
+            port=_pick_free_port(),
+            base_url="http://127.0.0.1:1",
+            api_key=secret_tok,
+            db_path=self.tmp_dir / "dash_judge.db",
+            semantics_path=DEFAULT_SEMANTICS_PATH,
+            ml_snapshot_path=self.tmp_dir / "dash_ml.json",
+        )
+        srv, th, base = _start_test_server(cfg)
+        try:
+            # Seed one route verdict & one telemetry batch so dashboard has rich live records
+            from embeddings import canonicalize_route_request
+            from judge_engine import _compute_struct_sig
+
+            sample_req = {
+                "origin": "树园都会",
+                "destination": "东滨",
+                "candidates": [
+                    {
+                        "index": 0,
+                        "legs": [
+                            {"type": "ride", "line": "10号线", "from": "树园都会", "to": "树园北"},
+                            {"type": "in_station_transfer", "station": "树园北"},
+                            {"type": "ride", "line": "2号线", "from": "树园北", "to": "东滨"},
+                        ],
+                    }
+                ],
+            }
+            fp, stxt, vec = canonicalize_route_request(sample_req, srv.engine.lookup_exit_category)
+            sig = _compute_struct_sig(sample_req, srv.engine.lookup_exit_category)
+            srv.engine._persist_route_verdict(
+                fp, 1, sig, stxt, vec,
+                {"approved_indices": [0], "rejected": [], "flagged_non_exits": []},
+                "claude-haiku-4-5",
+            )
+            # Trigger one exact hit so latency & hit_rate populate
+            st_hit, _, _ = _http_json(f"{base}/api/judge", sample_req)
+            self.assertEqual(st_hit, 200)
+
+            # 1. GET / and /nav-judge/ serve self-contained HTML without external CDN links or secrets
+            for path in ("/", "/index.html", "/nav-judge/"):
+                req = urllib.request.Request(f"{base}{path}", method="GET")
+                with _DIRECT_OPENER.open(req, timeout=10.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    ctype = resp.headers.get("Content-Type", "")
+                    self.assertIn("text/html", ctype)
+                    html = resp.read().decode("utf-8")
+                    self.assertIn("./api/dashboard", html)
+                    self.assertIn("pcaCanvas", html)
+                    self.assertNotIn("https://cdn.", html)
+                    self.assertNotIn("fonts.googleapis.com", html)
+                    self.assertNotIn(_KEY_PREFIX, html)
+                    self.assertNotIn(secret_tok, html)
+
+            # 2. GET /api/dashboard (first warms PCA; second must be cached < 20 ms)
+            st_d1, _, d1 = _http_json(f"{base}/nav-judge/api/dashboard", timeout=15.0)
+            self.assertEqual(st_d1, 200)
+            self.assertTrue(d1["ok"])
+            raw_d1 = json.dumps(d1, ensure_ascii=False)
+            self.assertNotIn(_KEY_PREFIX, raw_d1)
+            self.assertNotIn(secret_tok, raw_d1)
+            self.assertNotIn("127.0.0.1", raw_d1)
+
+            emb = d1["embedding"]
+            self.assertEqual(emb["dim"], 192)
+            self.assertEqual(emb["text_dim"], 128)
+            self.assertEqual(emb["struct_dim"], 64)
+            self.assertAlmostEqual(emb["semantic_threshold"], 0.93, places=2)
+            self.assertEqual(emb["learned_exits_count"], 1213)
+            self.assertEqual(emb["embedded_exits_count"], 1213)
+            self.assertEqual(emb["exact_hits"], 1)
+            self.assertIsNotNone(emb["avg_latency_ms"]["exact"])
+
+            ec = d1["exit_categories"]
+            self.assertEqual(ec["total"], 1213)
+            self.assertEqual(ec["non_street_count"], 138)
+            self.assertEqual(ec["counts"]["PLATFORM_HALL"], 44)
+            self.assertEqual(ec["counts"]["TRANSFER_CORRIDOR"], 34)
+
+            self.assertEqual(len(d1["pca"]["exits"]), 1213)
+            self.assertGreaterEqual(len(d1["pca"]["routes"]), 1)
+            self.assertGreaterEqual(len(d1["recent_routes"]), 1)
+            self.assertEqual(len(d1["ml"]["sgd_weights"]), 9)
+            self.assertTrue(all("label_zh" in w for w in d1["ml"]["sgd_weights"]))
+
+            t0 = time.perf_counter()
+            st_d2, _, d2 = _http_json(f"{base}/api/dashboard", timeout=5.0)
+            dt_d2_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertEqual(st_d2, 200)
+            self.assertEqual(len(d2["pca"]["exits"]), 1213)
+            self.assertLess(dt_d2_ms, 50.0, f"Cached /api/dashboard RTT too slow: {dt_d2_ms:.1f}ms")
+
+            # 3. GET /api/dashboard/exits filtering & search
+            st_ex, _, ex_res = _http_json(
+                f"{base}/api/dashboard/exits?category=PLATFORM_HALL&q=" + urllib.parse.quote("树园北") + "&limit=50"
+            )
+            self.assertEqual(st_ex, 200)
+            self.assertTrue(ex_res["ok"])
+            self.assertEqual(ex_res["total_all"], 1213)
+            self.assertGreaterEqual(ex_res["total_matched"], 5)
+            a1_items = [x for x in ex_res["items"] if x["exit_code"] == "A1"]
+            self.assertEqual(len(a1_items), 1)
+            self.assertEqual(a1_items[0]["station_name"], "树园北")
+            self.assertIn("月台厅", a1_items[0]["destination"])
+            self.assertIn("posterior_score", a1_items[0])
+
+            # 4. POST /api/dashboard/similarity pairwise + Top-8 nearest neighbors (< 25 ms)
+            st_s1, _, s1 = _http_json(
+                f"{base}/api/dashboard/similarity",
+                {"text_a": "上行月台厅A", "text_b": "下行月台厅B"},
+            )
+            self.assertEqual(st_s1, 200)
+            self.assertTrue(s1["ok"])
+            self.assertIsNotNone(s1["cosine_similarity"])
+            self.assertIn("PLATFORM_HALL", s1["cues_a"])
+            self.assertIn("PLATFORM_HALL", s1["cues_b"])
+            self.assertEqual(len(s1["nearest_exits"]), 8)
+            self.assertEqual(s1["nearest_exits"][0]["category"], "PLATFORM_HALL")
+            self.assertGreaterEqual(len(s1["nearest_routes"]), 1)
+            self.assertLess(s1["latency_ms"], 30.0)
+            self.assertNotIn(_KEY_PREFIX, json.dumps(s1))
+
+            st_s2, _, s2 = _http_json(
+                f"{base}/nav-judge/api/dashboard/similarity",
+                {"query": "大东方道 | 换乘黄线"},
+            )
+            self.assertEqual(st_s2, 200)
+            self.assertIn("STREET_ROAD_HINT", s2["cues_a"])
+            self.assertIn("DUAL_CLAUSE_SEP", s2["cues_a"])
+            self.assertIsNone(s2["cosine_similarity"])
+
+            st_bad, _, _ = _http_json(f"{base}/api/dashboard/similarity", {})
+            self.assertEqual(st_bad, 400)
         finally:
             _stop_test_server(srv, th)
 

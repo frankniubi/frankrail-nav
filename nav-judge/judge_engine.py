@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import array
 import json
+import operator
 import sqlite3
 import threading
 import time
@@ -22,10 +23,16 @@ from typing import Any, Optional
 
 from config import JudgeConfig
 from embeddings import (
+    LOCAL_DIM,
+    LOCAL_STRUCT_DIM,
+    LOCAL_TEXT_DIM,
     canonicalize_route_request,
+    compute_pca_2d,
     cosine_similarity,
+    describe_embedding_cues,
     embed_exit,
     pack_embedding,
+    project_vector_2d,
     unpack_embedding,
 )
 from llm_client import OpenAICompatClient
@@ -156,6 +163,8 @@ class JudgeEngine:
 
         # In-memory hot structures for sub-3ms Tier 1a/1b lookups
         self._exit_map: dict[str, dict[str, Any]] = {}
+        self._exit_meta_extra: dict[str, dict[str, str]] = {}
+        self._exit_embed_map: dict[str, array.array] = {}
         self._exit_vecs: list[tuple[str, array.array, dict[str, Any]]] = []
         self._route_exact: dict[str, dict[str, Any]] = {}
         self._route_vecs: list[tuple[str, int, str, array.array, dict[str, Any]]] = []
@@ -165,6 +174,22 @@ class JudgeEngine:
         self._stats_semantic_hits = 0
         self._stats_llm_calls = 0
         self._stats_degraded = 0
+        self._tier_lat_sum: dict[str, float] = {
+            "exact": 0.0,
+            "embedding": 0.0,
+            "llm": 0.0,
+            "fallback_offline": 0.0,
+        }
+        self._tier_lat_cnt: dict[str, int] = {
+            "exact": 0,
+            "embedding": 0,
+            "llm": 0,
+            "fallback_offline": 0,
+        }
+
+        self._pca_rev: int = 0
+        self._pca_cache_key: Optional[tuple[int, int, int]] = None
+        self._pca_cache_data: Optional[dict[str, Any]] = None
 
         self._load_existing_cache()
         self._load_bundled_semantics()
@@ -242,21 +267,40 @@ class JudgeEngine:
                 self._exit_map[rec["exit_key"]] = rec
                 if r["embedding"]:
                     try:
-                        self._exit_vecs.append((rec["exit_key"], unpack_embedding(r["embedding"]), rec))
+                        vec_arr = unpack_embedding(r["embedding"])
+                        self._exit_embed_map[rec["exit_key"]] = vec_arr
+                        self._exit_vecs.append((rec["exit_key"], vec_arr, rec))
                     except Exception:
                         pass
 
+    def _load_rich_catalog(self) -> dict[str, dict[str, Any]]:
+        cat_path = Path(self.cfg.catalog_path)
+        if not cat_path.is_file():
+            return {}
+        try:
+            raw = json.loads(cat_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if isinstance(raw, dict) and isinstance(raw.get("exits"), dict):
+            return raw["exits"]
+        return raw if isinstance(raw, dict) else {}
+
     def _load_bundled_semantics(self) -> None:
         sem_path = Path(self.cfg.semantics_path)
-        if not sem_path.is_file():
-            return
-        try:
-            raw = json.loads(sem_path.read_text(encoding="utf-8"))
-        except Exception:
-            return
+        entries: dict[str, Any] = {}
+        if sem_path.is_file():
+            try:
+                raw = json.loads(sem_path.read_text(encoding="utf-8"))
+                e = raw.get("exits") if isinstance(raw, dict) and isinstance(raw.get("exits"), dict) else raw
+                if isinstance(e, dict):
+                    entries = e
+            except Exception:
+                entries = {}
 
-        entries = raw.get("exits") if isinstance(raw, dict) and isinstance(raw.get("exits"), dict) else raw
-        if not isinstance(entries, dict):
+        rich_catalog = self._load_rich_catalog()
+        if not entries and rich_catalog:
+            entries = rich_catalog
+        if not entries:
             return
 
         now = time.time()
@@ -266,28 +310,45 @@ class JudgeEngine:
             for key, info in entries.items():
                 if ":" not in key or not isinstance(info, dict):
                     continue
-                role = _normalize_category(info.get("role") or info.get("category"))
-                conf = float(info.get("conf", info.get("confidence", 0.95)))
+                rich = rich_catalog.get(key) if isinstance(rich_catalog.get(key), dict) else {}
+                role = _normalize_category(info.get("role") or info.get("category") or rich.get("category") or rich.get("role"))
+                conf = float(info.get("conf", info.get("confidence", rich.get("confidence", 0.95))))
                 usable = role == "STREET_EXIT"
                 sid_s, code = key.split(":", 1)
                 try:
                     sid = int(sid_s)
                 except ValueError:
                     sid = 0
+                st_zh = str(info.get("station_name") or info.get("station_zh") or rich.get("station_zh") or rich.get("station_name") or "").strip()
+                st_en = str(info.get("station_en") or rich.get("station_en") or "").strip()
+                st_name = st_zh or st_en
+                dest = str(info.get("destination") or rich.get("destination") or "").strip()
+                reason_zh = str(info.get("reason_zh") or rich.get("reason_zh") or "").strip()
+                reason_en = str(info.get("reason_en") or rich.get("reason_en") or "").strip()
+                exit_kind = str(info.get("exit_kind") or info.get("exit_kind_raw") or rich.get("exit_kind") or rich.get("exit_kind_raw") or "").strip()
+                coord_src = str(info.get("coord_source") or rich.get("coord_source") or "").strip()
+                src_model = str(rich.get("model") or info.get("model") or "bundled_semantics").strip() or "bundled_semantics"
+
+                self._exit_meta_extra[key] = {
+                    "station_en": st_en,
+                    "exit_kind": exit_kind,
+                    "coord_source": coord_src,
+                }
                 seed_for_ml[key] = {"role": role, "conf": conf}
+
                 if key not in self._exit_map:
                     rec = {
                         "exit_key": key,
                         "station_id": sid,
                         "exit_code": code,
-                        "station_name": str(info.get("station_name") or ""),
-                        "destination_text": str(info.get("destination") or ""),
+                        "station_name": st_name,
+                        "destination_text": dest,
                         "category": role,
                         "usable_as_street_exit": usable,
                         "confidence": conf,
-                        "reason_zh": str(info.get("reason_zh") or ""),
-                        "reason_en": str(info.get("reason_en") or ""),
-                        "source": "bundled_semantics",
+                        "reason_zh": reason_zh,
+                        "reason_en": reason_en,
+                        "source": src_model,
                     }
                     self._exit_map[key] = rec
                     cur.execute(
@@ -296,13 +357,65 @@ class JudgeEngine:
                             exit_key, station_id, exit_code, station_name, destination_text,
                             category, usable_as_street_exit, confidence, reason_zh, reason_en,
                             embedding, source, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'bundled_semantics', ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
                         """,
                         (
                             key, sid, code, rec["station_name"], rec["destination_text"],
-                            role, 1 if usable else 0, conf, rec["reason_zh"], rec["reason_en"], now,
+                            role, 1 if usable else 0, conf, rec["reason_zh"], rec["reason_en"],
+                            src_model, now,
                         ),
                     )
+                else:
+                    rec = self._exit_map[key]
+                    changed = False
+                    if not rec.get("station_name") and st_name:
+                        rec["station_name"] = st_name
+                        changed = True
+                    if not rec.get("destination_text") and dest:
+                        rec["destination_text"] = dest
+                        changed = True
+                    if not rec.get("reason_zh") and reason_zh:
+                        rec["reason_zh"] = reason_zh
+                        changed = True
+                    if not rec.get("reason_en") and reason_en:
+                        rec["reason_en"] = reason_en
+                        changed = True
+                    if rec.get("source") == "bundled_semantics" and src_model != "bundled_semantics":
+                        rec["source"] = src_model
+                        changed = True
+                    if changed:
+                        cur.execute(
+                            """
+                            UPDATE learned_exits
+                            SET station_name=?, destination_text=?, reason_zh=?, reason_en=?, source=?
+                            WHERE exit_key=?
+                            """,
+                            (
+                                rec["station_name"],
+                                rec["destination_text"],
+                                rec["reason_zh"],
+                                rec["reason_en"],
+                                rec["source"],
+                                key,
+                            ),
+                        )
+
+            # Materialize in-memory 192-dim dense vectors for all exits lacking one
+            for key, rec in self._exit_map.items():
+                if key not in self._exit_embed_map:
+                    extra = self._exit_meta_extra.get(key) or {}
+                    vec = embed_exit(
+                        rec.get("station_name", ""),
+                        rec.get("exit_code", ""),
+                        rec.get("destination_text", ""),
+                        exit_kind=extra.get("exit_kind", ""),
+                        coord_source=extra.get("coord_source", ""),
+                    )
+                    arr = array.array("f", vec)
+                    self._exit_embed_map[key] = arr
+                    self._exit_vecs.append((key, arr, rec))
+
+            self._pca_rev += 1
             self._conn.commit()
         if self.ml is not None and seed_for_ml:
             self.ml.seed_exit_priors(seed_for_ml)
@@ -492,6 +605,7 @@ class JudgeEngine:
             self._route_vecs.append((fingerprint, cand_count, struct_sig, arr, v_mem))
             if len(self._route_vecs) > 8000:
                 self._route_vecs = self._route_vecs[-8000:]
+            self._pca_rev += 1
 
         # Promote flagged non-exits into learned_exits & Layer 3 ML exit_posteriors
         for fl in verdict.get("flagged_non_exits") or []:
@@ -586,8 +700,11 @@ class JudgeEngine:
             with self._lock:
                 exact_hit = self._route_exact.get(fingerprint)
             if exact_hit is not None:
+                lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 with self._lock:
                     self._stats_exact_hits += 1
+                    self._tier_lat_sum["exact"] += lat_ms
+                    self._tier_lat_cnt["exact"] += 1
                 self._bump_hit(fingerprint)
                 return {
                     "approved_indices": list(exact_hit["approved_indices"]),
@@ -596,7 +713,7 @@ class JudgeEngine:
                     "cached": True,
                     "cache_tier": "exact",
                     "model": exact_hit.get("_model", ""),
-                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "latency_ms": lat_ms,
                 }
 
         # Tier 1b: Semantic embedding nearest-neighbor lookup (cosine >= threshold, < 3 ms)
@@ -615,8 +732,11 @@ class JudgeEngine:
                     best_row = (fp_i, verdict_i)
             if best_row is not None and best_sim >= self.cfg.semantic_threshold:
                 hit_fp, hit_verdict = best_row
+                lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 with self._lock:
                     self._stats_semantic_hits += 1
+                    self._tier_lat_sum["embedding"] += lat_ms
+                    self._tier_lat_cnt["embedding"] += 1
                 self._bump_hit(hit_fp)
                 return {
                     "approved_indices": list(hit_verdict["approved_indices"]),
@@ -626,7 +746,7 @@ class JudgeEngine:
                     "cache_tier": "embedding",
                     "similarity": round(best_sim, 4),
                     "model": hit_verdict.get("_model", ""),
-                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "latency_ms": lat_ms,
                 }
 
         # Tier 2: Live fast small AI judge
@@ -643,8 +763,11 @@ class JudgeEngine:
                 self._persist_route_verdict(
                     fingerprint, cand_count, struct_sig, semantic_text, vec, verdict, res.model
                 )
+                lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 with self._lock:
                     self._stats_llm_calls += 1
+                    self._tier_lat_sum["llm"] += lat_ms
+                    self._tier_lat_cnt["llm"] += 1
                 return {
                     "approved_indices": verdict["approved_indices"],
                     "rejected": verdict["rejected"],
@@ -652,14 +775,17 @@ class JudgeEngine:
                     "cached": False,
                     "cache_tier": "llm",
                     "model": res.model,
-                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "latency_ms": lat_ms,
                 }
             except Exception:
                 pass
 
         # Safe fail-open degradation when upstream AI is offline, disabled, or times out
+        lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         with self._lock:
             self._stats_degraded += 1
+            self._tier_lat_sum["fallback_offline"] += lat_ms
+            self._tier_lat_cnt["fallback_offline"] += 1
         return {
             "approved_indices": list(valid_indices),
             "rejected": [],
@@ -668,7 +794,7 @@ class JudgeEngine:
             "cache_tier": "fallback_offline",
             "degraded": True,
             "model": "",
-            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "latency_ms": lat_ms,
         }
 
     def classify_exit(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -781,8 +907,11 @@ class JudgeEngine:
             blob = pack_embedding(vec)
             with self._lock:
                 self._exit_map[key] = rec
+                arr_vec = array.array("f", vec)
+                self._exit_embed_map[key] = arr_vec
                 self._exit_vecs = [x for x in self._exit_vecs if x[0] != key]
-                self._exit_vecs.append((key, array.array("f", vec), rec))
+                self._exit_vecs.append((key, arr_vec, rec))
+                self._pca_rev += 1
                 self._conn.execute(
                     """
                     INSERT INTO learned_exits (
@@ -887,3 +1016,495 @@ class JudgeEngine:
         if self.ml is not None:
             out["ml"] = self.ml.stats()
         return out
+
+    @staticmethod
+    def _format_route_summary(semantic_text: str) -> str:
+        tokens = [t.strip() for t in (semantic_text or "").split() if t.strip()]
+        if not tokens:
+            return "未命名路线"
+        skip = {
+            "ride", "walk", "drive", "transit", "metro", "hsr", "rail", "bus",
+            "exit_station", "enter_station", "in_station_transfer", "transfer",
+            "platform_hall", "transfer_corridor", "street_exit", "concourse",
+            "walkway_tunnel", "non_exit_sign",
+        }
+        seen: list[str] = []
+        for tok in tokens:
+            if tok.lower() in skip or tok.isdigit():
+                continue
+            if tok not in seen:
+                seen.append(tok)
+            if len(seen) >= 7:
+                break
+        if len(seen) >= 2:
+            head = f"{seen[0]} → {seen[1]}"
+            rest = seen[2:6]
+            return f"{head} · {' / '.join(rest)}" if rest else head
+        return " ".join(tokens[:8])[:96]
+
+    def _avg_latencies_locked(self) -> dict[str, Optional[float]]:
+        out: dict[str, Optional[float]] = {}
+        for k in ("exact", "embedding", "llm", "fallback_offline"):
+            cnt = self._tier_lat_cnt.get(k, 0)
+            out[k] = round(self._tier_lat_sum[k] / cnt, 2) if cnt > 0 else None
+        return out
+
+    def _ensure_pca_cache(self) -> dict[str, Any]:
+        with self._lock:
+            cache_key = (len(self._exit_map), len(self._route_vecs), self._pca_rev)
+            if self._pca_cache_data is not None and self._pca_cache_key == cache_key:
+                return self._pca_cache_data
+            exit_items = [
+                (k, self._exit_embed_map[k], self._exit_map[k])
+                for k in self._exit_map
+                if k in self._exit_embed_map
+            ]
+            route_rows = self._conn.execute(
+                "SELECT fingerprint, semantic_text, embedding, verdict_json, model, hit_count "
+                "FROM judged_routes ORDER BY last_hit_at DESC LIMIT 200"
+            ).fetchall()
+
+        vectors = [it[1] for it in exit_items]
+        pca = compute_pca_2d(vectors, n_iters=16)
+        mean = pca["mean"]
+        pc1 = pca["pc1"]
+        pc2 = pca["pc2"]
+        coords = pca["coords"]
+
+        # Per-category 192-dim centroids & separation quality diagnostics
+        cat_sums: dict[str, list[float]] = {}
+        cat_counts: dict[str, int] = {}
+        cat_xy_sums: dict[str, list[float]] = {}
+        d = len(mean)
+        for (_, vec, rec), (x, y) in zip(exit_items, coords):
+            c = str(rec.get("category") or "STREET_EXIT")
+            if c not in cat_sums:
+                cat_sums[c] = [0.0] * d
+                cat_counts[c] = 0
+                cat_xy_sums[c] = [0.0, 0.0]
+            cs = cat_sums[c]
+            for j in range(d):
+                cs[j] += float(vec[j])
+            cat_counts[c] += 1
+            cat_xy_sums[c][0] += x
+            cat_xy_sums[c][1] += y
+
+        cat_centroids_vec: dict[str, list[float]] = {}
+        cat_centroids_2d: dict[str, dict[str, Any]] = {}
+        for c, svec in cat_sums.items():
+            cnt = max(1, cat_counts[c])
+            norm = sum(v * v for v in svec) ** 0.5
+            cat_centroids_vec[c] = [v / norm for v in svec] if norm > 1e-12 else svec
+            cat_centroids_2d[c] = {
+                "count": cnt,
+                "x": round(cat_xy_sums[c][0] / cnt, 4),
+                "y": round(cat_xy_sums[c][1] / cnt, 4),
+            }
+
+        intra_acc: dict[str, float] = {c: 0.0 for c in cat_counts}
+        other_acc: dict[str, float] = {c: 0.0 for c in cat_counts}
+        hit_acc: dict[str, int] = {c: 0 for c in cat_counts}
+        mul = operator.mul
+        centroid_keys = list(cat_centroids_vec.keys())
+        for _, vec, rec in exit_items:
+            c = str(rec.get("category") or "STREET_EXIT")
+            s_own = sum(map(mul, vec, cat_centroids_vec[c]))
+            intra_acc[c] += s_own
+            best_other = -1.0
+            for oc in centroid_keys:
+                if oc == c:
+                    continue
+                so = sum(map(mul, vec, cat_centroids_vec[oc]))
+                if so > best_other:
+                    best_other = so
+            if best_other > -1.0:
+                other_acc[c] += best_other
+                if s_own > best_other:
+                    hit_acc[c] += 1
+
+        quality_by_cat: dict[str, dict[str, Any]] = {}
+        for c in VALID_CATEGORIES:
+            if c not in cat_counts:
+                continue
+            cnt = max(1, cat_counts[c])
+            intra = intra_acc[c] / cnt
+            other_mean = other_acc[c] / cnt if len(centroid_keys) > 1 else 0.0
+            acc = hit_acc[c] / cnt if len(centroid_keys) > 1 else 1.0
+            quality_by_cat[c] = {
+                "count": cat_counts[c],
+                "intra_centroid_sim": round(intra, 4),
+                "nearest_other_sim": round(other_mean, 4),
+                "separation_margin": round(intra - other_mean, 4),
+                "nearest_centroid_acc": round(acc, 4),
+            }
+
+        pca_exits = [
+            {
+                "k": key,
+                "st": rec.get("station_name") or "",
+                "code": rec.get("exit_code") or "",
+                "dest": (rec.get("destination_text") or "")[:90],
+                "cat": rec.get("category") or "STREET_EXIT",
+                "conf": round(float(rec.get("confidence", 0.95)), 3),
+                "x": xy[0],
+                "y": xy[1],
+            }
+            for (key, _, rec), xy in zip(exit_items, coords)
+        ]
+
+        pca_routes: list[dict[str, Any]] = []
+        for r in route_rows:
+            try:
+                rvec = unpack_embedding(r["embedding"])
+                rx, ry = project_vector_2d(rvec, mean, pc1, pc2)
+                verdict = json.loads(r["verdict_json"])
+                pca_routes.append(
+                    {
+                        "fp": str(r["fingerprint"])[:12],
+                        "summary": self._format_route_summary(str(r["semantic_text"])),
+                        "approved": len(verdict.get("approved_indices") or []),
+                        "rejected": len(verdict.get("rejected") or []),
+                        "hits": int(r["hit_count"]),
+                        "model": str(r["model"]),
+                        "x": rx,
+                        "y": ry,
+                    }
+                )
+            except Exception:
+                continue
+
+        result = {
+            "mean": mean,
+            "pc1": pc1,
+            "pc2": pc2,
+            "explained_variance_ratio": pca["explained_variance_ratio"],
+            "centroids": cat_centroids_2d,
+            "quality_by_category": quality_by_cat,
+            "exits": pca_exits,
+            "routes": pca_routes,
+        }
+        with self._lock:
+            self._pca_cache_key = cache_key
+            self._pca_cache_data = result
+        return result
+
+    def warm_dashboard_cache(self) -> float:
+        """Pre-computes the 2D PCA projection so the first `/api/dashboard` stays < 20 ms."""
+        t0 = time.perf_counter()
+        self._ensure_pca_cache()
+        return round((time.perf_counter() - t0) * 1000.0, 1)
+
+    def dashboard_snapshot(self, uptime_sec: float = 0.0) -> dict[str, Any]:
+        """Comprehensive read-only observability snapshot (ZERO secrets, ZERO internal IPs)."""
+        pca = self._ensure_pca_cache()
+        with self._lock:
+            total = self._stats_total
+            exact_hits = self._stats_exact_hits
+            sem_hits = self._stats_semantic_hits
+            llm_calls = self._stats_llm_calls
+            degraded = self._stats_degraded
+            hits = exact_hits + sem_hits
+            hit_rate = round(hits / total, 4) if total > 0 else 0.0
+            route_cache_size = len(self._route_exact)
+            exit_cache_size = len(self._exit_map)
+            embedded_exits_count = len(self._exit_embed_map)
+            avg_lat = self._avg_latencies_locked()
+
+            cat_counts = {c: 0 for c in VALID_CATEGORIES}
+            for rec in self._exit_map.values():
+                c = str(rec.get("category") or "STREET_EXIT")
+                cat_counts[c] = cat_counts.get(c, 0) + 1
+
+            recent_rows = self._conn.execute(
+                "SELECT id, fingerprint, candidate_count, semantic_text, verdict_json, model, hit_count, created_at, last_hit_at "
+                "FROM judged_routes ORDER BY last_hit_at DESC LIMIT 50"
+            ).fetchall()
+            hit_sum_row = self._conn.execute(
+                "SELECT COALESCE(SUM(hit_count), 0) AS s FROM judged_routes"
+            ).fetchone()
+            persisted_hit_count = int(hit_sum_row["s"]) if hit_sum_row else 0
+
+        recent_routes: list[dict[str, Any]] = []
+        for r in recent_rows:
+            try:
+                verdict = json.loads(r["verdict_json"])
+            except Exception:
+                verdict = {"approved_indices": [], "rejected": [], "flagged_non_exits": []}
+            rej_list = verdict.get("rejected") or []
+            app_list = verdict.get("approved_indices") or []
+            flags = verdict.get("flagged_non_exits") or []
+            recent_routes.append(
+                {
+                    "id": int(r["id"]),
+                    "fingerprint_prefix": str(r["fingerprint"])[:12],
+                    "candidate_count": int(r["candidate_count"]),
+                    "route_summary": self._format_route_summary(str(r["semantic_text"])),
+                    "approved_indices": app_list,
+                    "approved_count": len(app_list),
+                    "rejected_count": len(rej_list),
+                    "rejected": rej_list,
+                    "flagged_non_exits": flags,
+                    "model": str(r["model"]),
+                    "hit_count": int(r["hit_count"]),
+                    "created_at": round(float(r["created_at"]), 1),
+                    "last_hit_at": round(float(r["last_hit_at"]), 1),
+                }
+            )
+
+        street_count = cat_counts.get("STREET_EXIT", 0)
+        non_street_count = exit_cache_size - street_count
+        pub = self.cfg.public_summary()
+
+        return {
+            "ok": True,
+            "generated_at": round(time.time(), 1),
+            "uptime_sec": round(float(uptime_sec), 1),
+            "service": {
+                "enabled": pub["enabled"],
+                "chat_model": pub["chat_model"],
+                "fallback_models": pub["fallback_models"],
+                "timeout_sec": pub["timeout_sec"],
+            },
+            "embedding": {
+                "embed_mode": pub["embed_mode"],
+                "embed_model": pub["embed_model"],
+                "dim": LOCAL_DIM,
+                "text_dim": LOCAL_TEXT_DIM,
+                "struct_dim": LOCAL_STRUCT_DIM,
+                "semantic_threshold": self.cfg.semantic_threshold,
+                "exit_semantic_threshold": 0.96,
+                "cache_size": route_cache_size,
+                "learned_exits_count": exit_cache_size,
+                "embedded_exits_count": embedded_exits_count,
+                "requests_total": total,
+                "exact_hits": exact_hits,
+                "semantic_hits": sem_hits,
+                "llm_calls": llm_calls,
+                "degraded_fallbacks": degraded,
+                "hit_rate": hit_rate,
+                "persisted_hit_count": persisted_hit_count,
+                "avg_latency_ms": avg_lat,
+                "pca_explained_variance_ratio": pca["explained_variance_ratio"],
+                "quality_by_category": pca["quality_by_category"],
+            },
+            "exit_categories": {
+                "counts": cat_counts,
+                "total": exit_cache_size,
+                "street_count": street_count,
+                "non_street_count": non_street_count,
+            },
+            "recent_routes": recent_routes,
+            "pca": {
+                "explained_variance_ratio": pca["explained_variance_ratio"],
+                "centroids": pca["centroids"],
+                "exits": pca["exits"],
+                "routes": pca["routes"],
+            },
+            "ml": self.ml.dashboard_summary() if self.ml is not None else {},
+        }
+
+    def query_exits(
+        self,
+        *,
+        category: str = "",
+        q: str = "",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Searchable/filterable view of all learned station exits with live ML posteriors."""
+        cat_filter = (category or "").strip().upper()
+        q_norm = (q or "").strip().lower()
+        lim = max(1, min(500, int(limit)))
+        off = max(0, int(offset))
+
+        posteriors = self.ml.get_exit_posterior_map() if self.ml is not None else {}
+        with self._lock:
+            all_recs = list(self._exit_map.values())
+            extra_map = dict(self._exit_meta_extra)
+
+        matched: list[dict[str, Any]] = []
+        for rec in all_recs:
+            cat = str(rec.get("category") or "STREET_EXIT")
+            if cat_filter == "NON_STREET":
+                if cat == "STREET_EXIT":
+                    continue
+            elif cat_filter and cat_filter != "ALL":
+                if cat != cat_filter:
+                    continue
+
+            key = str(rec["exit_key"])
+            extra = extra_map.get(key) or {}
+            st_zh = str(rec.get("station_name") or "")
+            st_en = str(extra.get("station_en") or "")
+            code = str(rec.get("exit_code") or "")
+            dest = str(rec.get("destination_text") or "")
+            reason = str(rec.get("reason_zh") or rec.get("reason_en") or "")
+
+            if q_norm:
+                hay = f"{st_zh} {st_en} {code} {dest} {reason} {key} {cat}".lower()
+                if q_norm not in hay:
+                    continue
+
+            post = posteriors.get(key)
+            matched.append(
+                {
+                    "exit_key": key,
+                    "station_id": int(rec.get("station_id", 0)),
+                    "station_name": st_zh,
+                    "station_en": st_en,
+                    "exit_code": code,
+                    "destination": dest,
+                    "category": cat,
+                    "usable_as_street_exit": bool(rec.get("usable_as_street_exit", cat == "STREET_EXIT")),
+                    "confidence": round(float(rec.get("confidence", 0.95)), 3),
+                    "posterior_score": post["score"] if post else (0.94 if cat == "STREET_EXIT" else 0.05),
+                    "use_success_count": post["use_success_count"] if post else 0,
+                    "use_fail_count": post["use_fail_count"] if post else 0,
+                    "judge_reject_count": post["judge_reject_count"] if post else 0,
+                    "reason_zh": reason,
+                    "source": str(rec.get("source") or ""),
+                }
+            )
+
+        # Put non-street or high-signal items in predictable station/code order
+        cat_rank = {
+            "PLATFORM_HALL": 0,
+            "TRANSFER_CORRIDOR": 1,
+            "CONCOURSE": 2,
+            "WALKWAY_TUNNEL": 3,
+            "NON_EXIT_SIGN": 4,
+            "STREET_EXIT": 5,
+        }
+        matched.sort(key=lambda x: (cat_rank.get(x["category"], 9), x["station_name"], x["exit_code"]))
+
+        return {
+            "ok": True,
+            "total_all": len(all_recs),
+            "total_matched": len(matched),
+            "limit": lim,
+            "offset": off,
+            "category": cat_filter or "ALL",
+            "q": q or "",
+            "items": matched[off : off + lim],
+        }
+
+    def analyze_similarity(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Interactive Embedding Similarity Lab (< 5 ms): pairwise cosine + cues + Top-8 neighbors."""
+        t0 = time.perf_counter()
+        query = str(payload.get("query") or "").strip()
+        text_a = str(payload.get("text_a") or query or "").strip()
+        text_b = str(payload.get("text_b") or "").strip()
+        station_a = str(payload.get("station_a") or "").strip()
+        code_a = str(payload.get("code_a") or "").strip()
+        station_b = str(payload.get("station_b") or "").strip()
+        code_b = str(payload.get("code_b") or "").strip()
+        top_k = max(1, min(20, int(payload.get("top_k") or 8)))
+
+        if not text_a and not text_b:
+            return {
+                "ok": False,
+                "error": "text_a or query is required",
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        if not text_a:
+            text_a, text_b = text_b, ""
+
+        vec_a = embed_exit(station_a, code_a, text_a)
+        cues_a = describe_embedding_cues(text_a, exit_code=code_a)
+
+        sim_total: Optional[float] = None
+        sim_text: Optional[float] = None
+        sim_struct: Optional[float] = None
+        cues_b: list[str] = []
+        vec_b: Optional[list[float]] = None
+
+        if text_b:
+            vec_b = embed_exit(station_b, code_b, text_b)
+            cues_b = describe_embedding_cues(text_b, exit_code=code_b)
+            sim_total = round(cosine_similarity(vec_a, vec_b), 4)
+            sim_text = round(cosine_similarity(vec_a[:LOCAL_TEXT_DIM], vec_b[:LOCAL_TEXT_DIM]), 4)
+            sim_struct = round(cosine_similarity(vec_a[LOCAL_TEXT_DIM:], vec_b[LOCAL_TEXT_DIM:]), 4)
+
+        with self._lock:
+            exit_snap = [(k, self._exit_embed_map[k], self._exit_map[k]) for k in self._exit_map if k in self._exit_embed_map]
+            route_snap = list(self._route_vecs)
+            route_meta_rows = self._conn.execute(
+                "SELECT fingerprint, semantic_text, model, hit_count FROM judged_routes"
+            ).fetchall()
+            pca_cache = self._pca_cache_data
+
+        route_meta = {
+            str(r["fingerprint"]): (str(r["semantic_text"]), str(r["model"]), int(r["hit_count"]))
+            for r in route_meta_rows
+        }
+
+        mul = operator.mul
+        scored_exits: list[tuple[float, str, dict[str, Any]]] = []
+        for k, v_i, rec_i in exit_snap:
+            s = sum(map(mul, vec_a, v_i)) if len(v_i) == len(vec_a) else cosine_similarity(vec_a, v_i)
+            scored_exits.append((s, k, rec_i))
+        scored_exits.sort(key=lambda x: x[0], reverse=True)
+
+        nearest_exits = [
+            {
+                "exit_key": k,
+                "station_name": rec.get("station_name") or "",
+                "exit_code": rec.get("exit_code") or "",
+                "destination": rec.get("destination_text") or "",
+                "category": rec.get("category") or "STREET_EXIT",
+                "confidence": round(float(rec.get("confidence", 0.95)), 3),
+                "reason_zh": rec.get("reason_zh") or "",
+                "similarity": round(sim, 4),
+            }
+            for sim, k, rec in scored_exits[:top_k]
+        ]
+
+        scored_routes: list[tuple[float, str, dict[str, Any]]] = []
+        for fp_i, _, _, v_i, verdict_i in route_snap:
+            s = sum(map(mul, vec_a, v_i)) if len(v_i) == len(vec_a) else cosine_similarity(vec_a, v_i)
+            scored_routes.append((s, fp_i, verdict_i))
+        scored_routes.sort(key=lambda x: x[0], reverse=True)
+
+        nearest_routes = []
+        for sim, fp_i, verdict_i in scored_routes[:top_k]:
+            stxt, rmodel, rhits = route_meta.get(fp_i, ("", verdict_i.get("_model", ""), 0))
+            nearest_routes.append(
+                {
+                    "fingerprint_prefix": fp_i[:12],
+                    "route_summary": self._format_route_summary(stxt),
+                    "approved_count": len(verdict_i.get("approved_indices") or []),
+                    "rejected_count": len(verdict_i.get("rejected") or []),
+                    "model": rmodel,
+                    "hit_count": rhits,
+                    "similarity": round(sim, 4),
+                }
+            )
+
+        pca_pt_a = None
+        pca_pt_b = None
+        if pca_cache and pca_cache.get("mean"):
+            ax, ay = project_vector_2d(vec_a, pca_cache["mean"], pca_cache["pc1"], pca_cache["pc2"])
+            pca_pt_a = {"x": ax, "y": ay}
+            if vec_b is not None:
+                bx, by = project_vector_2d(vec_b, pca_cache["mean"], pca_cache["pc1"], pca_cache["pc2"])
+                pca_pt_b = {"x": bx, "y": by}
+
+        return {
+            "ok": True,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "dim": LOCAL_DIM,
+            "text_dim": LOCAL_TEXT_DIM,
+            "struct_dim": LOCAL_STRUCT_DIM,
+            "semantic_threshold": self.cfg.semantic_threshold,
+            "text_a": text_a,
+            "text_b": text_b,
+            "cosine_similarity": sim_total,
+            "text_cosine": sim_text,
+            "struct_cosine": sim_struct,
+            "cues_a": cues_a,
+            "cues_b": cues_b,
+            "pca_point_a": pca_pt_a,
+            "pca_point_b": pca_pt_b,
+            "nearest_exits": nearest_exits,
+            "nearest_routes": nearest_routes,
+        }

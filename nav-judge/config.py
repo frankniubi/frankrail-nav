@@ -23,6 +23,7 @@ DEFAULT_SEMANTICS_PATH = (
     / "data"
     / "exit_semantics.json"
 )
+DEFAULT_CATALOG_PATH = PACKAGE_DIR / "exit_catalog.json"
 DEFAULT_DATA_DIR = PACKAGE_DIR / "data"
 
 
@@ -63,6 +64,7 @@ class JudgeConfig:
     http_proxy: str = ""
     db_path: Path = DEFAULT_DATA_DIR / "nav_judge.db"
     semantics_path: Path = DEFAULT_SEMANTICS_PATH
+    catalog_path: Path = DEFAULT_CATALOG_PATH
     ml_snapshot_path: Path = DEFAULT_DATA_DIR / "ml_learned_weights.json"
     timeout_sec: float = 4.5
     max_concurrency: int = 4
@@ -97,6 +99,9 @@ class JudgeConfig:
             "fallback_models": list(self.fallback_models),
             "embed_mode": "hybrid_api_local" if self.embed_api_enabled else "local_dense_bilingual",
             "embed_model": self.embed_model or None,
+            "embed_dim": 192,
+            "embed_text_dim": 128,
+            "embed_struct_dim": 64,
             "semantic_threshold": self.semantic_threshold,
             "timeout_sec": self.timeout_sec,
         }
@@ -108,6 +113,7 @@ def load_config(
     port: Optional[int] = None,
     db_path: Optional[Path] = None,
     semantics_path: Optional[Path] = None,
+    catalog_path: Optional[Path] = None,
     ml_snapshot_path: Optional[Path] = None,
 ) -> JudgeConfig:
     env_db = _env_str("NAV_JUDGE_DB_PATH", "")
@@ -115,6 +121,17 @@ def load_config(
 
     env_sem = _env_str("NAV_JUDGE_SEMANTICS_PATH", "")
     resolved_sem = Path(semantics_path) if semantics_path is not None else (Path(env_sem) if env_sem else DEFAULT_SEMANTICS_PATH)
+
+    env_cat = _env_str("NAV_JUDGE_CATALOG_PATH", "")
+    if catalog_path is not None:
+        resolved_cat = Path(catalog_path)
+    elif env_cat:
+        resolved_cat = Path(env_cat)
+    elif DEFAULT_CATALOG_PATH.is_file():
+        resolved_cat = DEFAULT_CATALOG_PATH
+    else:
+        alt_cat = REPO_ROOT / "work" / "nav_recon" / "signs_transit" / "exit_semantics.json"
+        resolved_cat = alt_cat if alt_cat.is_file() else DEFAULT_CATALOG_PATH
 
     env_snap = _env_str("NAV_JUDGE_ML_SNAPSHOT_PATH", "")
     resolved_snap = (
@@ -146,6 +163,7 @@ def load_config(
         http_proxy=explicit_proxy,
         db_path=resolved_db,
         semantics_path=resolved_sem,
+        catalog_path=resolved_cat,
         ml_snapshot_path=resolved_snap,
         timeout_sec=max(1.0, _env_float("NAV_JUDGE_TIMEOUT_SEC", 4.5)),
         max_concurrency=max(1, _env_int("NAV_JUDGE_MAX_CONCURRENCY", 4)),
