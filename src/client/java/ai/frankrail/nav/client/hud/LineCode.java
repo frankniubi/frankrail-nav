@@ -32,7 +32,7 @@ public final class LineCode {
             m = EN_NUMBERED.matcher(en);
         }
         if (m.matches()) {
-            return List.of(m.group(1) + (m.group(2) == null ? "" : zhFirst ? "快" : "X"));
+            return List.of(m.group(1) + (m.group(2) == null ? "" : zhFirst ? "快" : "E"));
         }
         m = LEADING.matcher(zhFirst || en.isEmpty() ? zh : en);
         if (m.find() && m.group(1).matches(".*\\d.*") && !m.group(1).matches("\\d+")) {

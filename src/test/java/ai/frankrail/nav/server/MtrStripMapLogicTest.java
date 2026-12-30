@@ -11,12 +11,23 @@ import ai.frankrail.nav.client.MtrStripMapModel.StripMapPosition;
 import ai.frankrail.nav.client.MtrStripMapModel.StripStop;
 import ai.frankrail.nav.client.MtrStripMapModel.StripTransportMode;
 import ai.frankrail.nav.client.PlatformBeaconRenderer;
+import ai.frankrail.nav.client.hud.HudInk;
+import ai.frankrail.nav.client.hud.LineCode;
 import ai.frankrail.nav.client.hud.StripLayout;
 import ai.frankrail.nav.client.hud.StripLayout.Frame;
 import ai.frankrail.nav.client.hud.StripLayout.Slot;
 import ai.frankrail.nav.client.hud.StripLayout.Viewport;
+import ai.frankrail.nav.client.hud.StripMapPainter;
+import ai.frankrail.nav.core.FareControl;
 import ai.frankrail.nav.core.HudStyle;
+import ai.frankrail.nav.core.NavGuidanceSnapshot;
+import ai.frankrail.nav.core.NavLeg;
 import ai.frankrail.nav.core.NavPreferences;
+import ai.frankrail.nav.core.NavRoute;
+import ai.frankrail.nav.core.NavSession;
+import ai.frankrail.nav.core.NavStage;
+import ai.frankrail.nav.core.StationExit;
+import ai.frankrail.nav.core.TransitMode;
 import ai.frankrail.nav.core.TravelProfile;
 import ai.frankrail.nav.net.ClientCacheConfig;
 import com.google.gson.JsonObject;
@@ -467,6 +478,156 @@ final class MtrStripMapLogicTest {
         assertTrue(en.get("screen.frankrail_nav.action.stripmap.off").getAsString().contains("Hidden"));
         assertTrue(zh.has("hud.frankrail_nav.platform.go_to"));
         assertTrue(zh.has("message.frankrail_nav.stripmap_corner"));
+    }
+
+    @Test
+    void line3ExpressShortCodeIs3EAndDoyueSaiAirportIataIsDYS() {
+        assertEquals(List.of("3E"), LineCode.forms("3号线快线", "Line 3 Express", false));
+        assertEquals(List.of("3E"), LineCode.forms("Line 3 Express", "Line 3 Express", false));
+        assertEquals(List.of("3快"), LineCode.forms("3号线快线", "Line 3 Express", true));
+        assertFalse(LineCode.forms("3号线快线", "Line 3 Express", false).contains("3X"));
+
+        assertEquals("DYS", MtrStripMapModel.deriveAirportCode("桃源山机场", "Doyuesai Airport", "桃源山航线", true));
+        assertEquals("DYS", MtrStripMapModel.deriveAirportCode("桃源山", "Doyue Sai", "", false));
+        assertEquals("DYS", MtrStripMapModel.deriveAirportCode("桃源山国际机场", "Doyue Sai Intl", "IVN-DYS", false));
+    }
+
+    @Test
+    void reversedPathDataTravelDirectionFlipsRightVectorForTurnbackTrains() {
+        // Track runs East-West between X=50 (p1=min) and X=100 (p2=max); platform blocks are on South (+Z) side.
+        // Forward train (X=50 -> X=100, reversePositions=false): moving East (+1, 0) => RIGHT is South (0, +1) => RIGHT doors!
+        double[] fwdEast = MtrStripMapModel.travelDirectionFromOrderedEndpoints(50, 0, 100, 0, false);
+        assertEquals(1.0, fwdEast[0], 1e-6);
+        assertEquals(0.0, fwdEast[1], 1e-6);
+        double[] rightEast = MtrStripMapModel.rightVectorXZ(fwdEast[0], fwdEast[1]);
+        assertEquals(0.0, rightEast[0], 1e-6);
+        assertEquals(1.0, rightEast[1], 1e-6);
+
+        // Return train after reversing at terminus (X=100 -> X=50, reversePositions=true):
+        // p1/p2 from getOrderedPosition1/2 are STILL (50,0) and (100,0), so reversePositions=true MUST flip travel to West (-1, 0)
+        // => RIGHT is North (0, -1), so South (+Z) platform is now on the LEFT!
+        double[] fwdWest = MtrStripMapModel.travelDirectionFromOrderedEndpoints(50, 0, 100, 0, true);
+        assertEquals(-1.0, fwdWest[0], 1e-6);
+        assertEquals(0.0, fwdWest[1], 1e-6);
+        double[] rightWest = MtrStripMapModel.rightVectorXZ(fwdWest[0], fwdWest[1]);
+        assertEquals(0.0, rightWest[0], 1e-6);
+        assertEquals(-1.0, rightWest[1], 1e-6);
+
+        // North-South track: p1=(0,-100), p2=(0,-50). Moving North (reversePositions=true) => fwd=(0,-1), RIGHT=East(+1,0)
+        double[] fwdNorth = MtrStripMapModel.travelDirectionFromOrderedEndpoints(0, -100, 0, -50, true);
+        assertEquals(0.0, fwdNorth[0], 1e-6);
+        assertEquals(-1.0, fwdNorth[1], 1e-6);
+        double[] rightNorth = MtrStripMapModel.rightVectorXZ(fwdNorth[0], fwdNorth[1]);
+        assertEquals(1.0, rightNorth[0], 1e-6);
+        assertEquals(0.0, rightNorth[1], 1e-6);
+    }
+
+    @Test
+    void stripMapPainterExpandsWideInterchangeStationWithoutTruncationOrBoundsOverflow() {
+        List<InterchangeBadge> megaHubBadges = List.of(
+                new InterchangeBadge("2号线", "Line 2", 0x0077CC, false, false, false),
+                new InterchangeBadge("3号线快线", "Line 3 Express", 0x009944, false, false, false),
+                new InterchangeBadge("10号线", "Line 10", 0xE67E22, false, false, false),
+                new InterchangeBadge("13号线", "Line 13", 0xE84393, false, false, false),
+                new InterchangeBadge("14号线", "Line 14", 0x00A878, false, false, false),
+                new InterchangeBadge("T4线", "Line T4", 0x8E44AD, false, false, false),
+                new InterchangeBadge("铁路", "Railway", 0x4A5564, true, false, false),
+                new InterchangeBadge("公交", "Bus", 0x4C7F48, false, false, true)
+        );
+        List<StripStop> hubStops = List.of(
+                stop(1, 101, "1", "沙城", "Desert Town", 64),
+                new StripStop(2, 201, "2", "树园都会", "Treetrunk Central", 0, 64, 0, megaHubBadges),
+                stop(3, 301, "1", "心湖", "Sinwoo", 64),
+                stop(4, 401, "1", "东滨", "East Coast", 64)
+        );
+        List<StripStop> plainStops = List.of(
+                stop(1, 101, "1", "沙城", "Desert Town", 64),
+                stop(2, 201, "2", "树园都会", "Treetrunk Central", 64),
+                stop(3, 301, "1", "心湖", "Sinwoo", 64),
+                stop(4, 401, "1", "东滨", "East Coast", 64)
+        );
+
+        LiveTransitRideState hubRide = new LiveTransitRideState(
+                true, 1L, 1L, 14L, "14号线", "Line 14", "14", 0x00A878,
+                "东滨", "East Coast", StripTransportMode.METRO, hubStops, false,
+                0, 1, MotionState.IN_MOTION, DoorSide.RIGHT, 55.0, 20, 180.0, 2000.0, 0.2, 64.0, 1, 4, false, 0L
+        );
+        LiveTransitRideState plainRide = new LiveTransitRideState(
+                true, 1L, 1L, 14L, "14号线", "Line 14", "14", 0x00A878,
+                "东滨", "East Coast", StripTransportMode.METRO, plainStops, false,
+                0, 1, MotionState.IN_MOTION, DoorSide.RIGHT, 55.0, 20, 180.0, 2000.0, 0.2, 64.0, 1, 4, false, 0L
+        );
+
+        HudInk ink = new HudInk(15);
+        int[][] viewports = {{1920, 1080, 2}, {1844, 1495, 2}, {1280, 720, 2}, {2560, 1440, 3}};
+        for (int[] vp : viewports) {
+            int reach = StripLayout.minimapReach(vp[0], vp[1], 1);
+            Viewport v = new Viewport(vp[0], vp[1], vp[2], reach);
+            StripMapPainter.Placed placedHub = StripMapPainter.top(v, 8, hubRide, NavOverlayContext.NONE, true, ink);
+            StripMapPainter.Placed placedPlain = StripMapPainter.top(v, 8, plainRide, NavOverlayContext.NONE, true, ink);
+            assertNotNull(placedHub.scene());
+            assertTrue(placedHub.frame().pxW() >= placedPlain.frame().pxW(),
+                    "Mega-interchange panel should expand at least as wide as plain panel");
+            int x0 = placedHub.frame().x() * vp[2];
+            int x1 = x0 + placedHub.frame().pxW();
+            assertTrue(x0 >= 0 && x1 <= vp[0] - reach, "Expanded top panel must stay clear of VoxelMap");
+
+            // Corner card must also render all 8 badges cleanly without crashing or overflowing viewport
+            StripMapPainter.Placed cornerHub = StripMapPainter.corner(v, hubRide, NavOverlayContext.NONE, true, ink);
+            assertNotNull(cornerHub.scene());
+            assertTrue(cornerHub.frame().y() >= 0 && cornerHub.frame().y() + cornerHub.frame().h() <= v.guiH());
+        }
+    }
+
+    @Test
+    void navSessionDetectsAlreadyInsideIvenAirportRailsEvenFarFromExitA1() {
+        long iarStationId = -6857034324936018467L;
+        StationExit exitA1 = new StationExit(
+                1, iarStationId, "十六机场铁路", "Iven Airport Rails", "A1",
+                -786.0, 68.0, -135.0, -1, 0.0f, FareControl.GATED, "2号3号航站楼"
+        );
+        NavLeg walkToA1 = new NavLeg(
+                NavLeg.LegKind.WALK, null, 0L, 0L, 0L,
+                "步行至 A1口", "前往十六机场铁路站", 0x3B82F6, 55.0, 40.0, 0,
+                exitA1, null, List.of(),
+                List.of(new double[]{-830.0, 68.0, -145.0}, new double[]{-786.0, 68.0, -135.0}),
+                List.of()
+        );
+        NavLeg transitT4 = new NavLeg(
+                NavLeg.LegKind.TRANSIT, TransitMode.METRO, 404L, 4850625064699984490L, 0L,
+                "乘坐 T4", "十六机场铁路 D月台 上车", 0x00A878, 5000.0, 500.0, 5,
+                exitA1, null, List.of(),
+                List.of(new double[]{-755.0, 63.0, -115.5}, new double[]{200.0, 63.0, -115.5}),
+                List.of(),
+                "D", -755.0, 63.0, -115.5, "树园都会", ""
+        );
+        NavRoute route = new NavRoute(
+                "T4联运", "十六机场铁路 -> 树园都会", 5055.0, 540.0, 0,
+                List.of(walkToA1, transitT4),
+                List.of(new double[]{-830.0, 68.0, -145.0}, new double[]{-786.0, 68.0, -135.0}, new double[]{-755.0, 63.0, -115.5})
+        );
+
+        // 1. Outside station: stays on walk leg 0
+        NavSession sess = new NavSession(List.of(route), 0, NavPreferences.defaults(), HudStyle.STANDARD, "树园都会", null);
+        NavGuidanceSnapshot outside = sess.update(-825.0, 68.0, -142.0, 0f, 1.5, false, null, null, null, null, 1000L);
+        assertEquals(0, sess.currentLegIndex());
+        assertEquals(NavStage.WALKING_DIRECT, outside.stage());
+
+        // 2. Player walks onto platform (-760, 64, -104), 40.5m from Exit A1 but 12.5m from Platform D:
+        // MUST immediately advance out of "Enter station Exit A1" into WAITING_PLATFORM!
+        NavGuidanceSnapshot onPlatform = sess.update(-760.0, 64.0, -104.0, 0f, 0.5, false, null, null, 45, null, 2000L);
+        assertEquals(1, sess.currentLegIndex(), "Standing on Platform C/D must advance past Exit A1 walk leg");
+        assertEquals(NavStage.WAITING_PLATFORM, onPlatform.stage());
+        assertNotNull(onPlatform.platformGuidance());
+        assertTrue(onPlatform.platformGuidance().insideStation());
+
+        // 3. Player inside station concourse (far from BOTH Exit A1 and Platform D, e.g. 48m away) detected via live MTR Station.inArea:
+        NavSession sessLive = new NavSession(List.of(route), 0, NavPreferences.defaults(), HudStyle.STANDARD, "树园都会", null);
+        NavGuidanceSnapshot inConcourse = sessLive.update(-730.0, 72.0, -75.0, 0f, 1.0, false, null, null, 60, iarStationId, 3000L);
+        assertEquals(1, sessLive.currentLegIndex(), "Live MTR station containment must advance past Exit A1 approach leg");
+        assertEquals(NavStage.ENTERING_STATION, inConcourse.stage());
+        assertNotNull(inConcourse.platformGuidance());
+        assertTrue(inConcourse.platformGuidance().insideStation(), "Must show in-station platform guidance, never 'Enter station Exit A1'");
     }
 
     private static StripStop stop(long stId, long pId, String pName, String zh, String en, double y) {

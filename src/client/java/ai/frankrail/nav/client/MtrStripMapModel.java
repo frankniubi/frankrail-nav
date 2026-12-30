@@ -763,7 +763,31 @@ public final class MtrStripMapModel {
     }
 
     /**
-     * Derives a clean 3-letter IATA-like airport code for the Airplane flight display (e.g. {@code LCY}, {@code IVN}, {@code GIA}).
+     * Computes unit travel direction {@code [fwdX, fwdZ]} from MTR {@link org.mtr.core.data.PathData}'s
+     * {@code getOrderedPosition1()} / {@code getOrderedPosition2()} and {@code reversePositions}.
+     *
+     * <p>In MTR 4.0.5, {@code getOrderedPosition1/2} are canonically sorted ({@code min -> max}),
+     * so when {@code reversePositions == true} the true travel direction is {@code p2 -> p1}, not {@code p1 -> p2}.
+     */
+    public static double[] travelDirectionFromOrderedEndpoints(
+            double p1x, double p1z, double p2x, double p2z, boolean reversePositions
+    ) {
+        double dx = reversePositions ? (p1x - p2x) : (p2x - p1x);
+        double dz = reversePositions ? (p1z - p2z) : (p2z - p1z);
+        double len = Math.hypot(dx, dz);
+        if (len <= 1e-6) {
+            return new double[]{0.0, 0.0};
+        }
+        return new double[]{dx / len, dz / len};
+    }
+
+    /** Right-hand unit vector perpendicular to forward travel {@code (fwdX, fwdZ)} in Minecraft XZ (+X East, +Z South). */
+    public static double[] rightVectorXZ(double fwdX, double fwdZ) {
+        return new double[]{-fwdZ, fwdX};
+    }
+
+    /**
+     * Derives a clean 3-letter IATA-like airport code for the Airplane flight display (e.g. {@code LCY}, {@code IVN}, {@code DYS}).
      */
     public static String deriveAirportCode(String stationZh, String stationEn, String routeName, boolean isOrigin) {
         // 1. Check route name like "LCY-IVN", "GIA-CT2", "LCY-DDC"
@@ -783,7 +807,7 @@ public final class MtrStripMapModel {
         if (combined.contains("十六机场") || combined.contains("iven") || combined.contains("ivn")) return "IVN";
         if (combined.contains("碧坪") || combined.contains("greenfield") || combined.contains("gia")) return "GIA";
         if (combined.contains("梅友") || combined.contains("meiyou")) return "MYA";
-        if (combined.contains("桃园") || combined.contains("taoyuan") || combined.contains("doyue")) return "TYN";
+        if (combined.contains("桃源") || combined.contains("桃园") || combined.contains("doyue") || combined.contains("dys")) return "DYS";
         if (combined.contains("南中心") || combined.contains("south center")) return "SCA";
         if (combined.contains("铜钿") || combined.contains("doondee")) return "DDC";
 

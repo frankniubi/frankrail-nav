@@ -143,6 +143,21 @@ public final class MtrClientTelemetryBridge {
     }
 
     /**
+     * Returns the live MTR station ID containing {@code (px, py, pz)} (checking both {@code Station.inArea}
+     * and platform vertical envelope), or {@code 0L} if not inside any MTR station.
+     */
+    public static long findContainingStationId(double px, double py, double pz) {
+        if (!MTR_LOADED || accessorFailed) {
+            return 0L;
+        }
+        try {
+            return DirectAccessor.findContainingStationId(px, py, pz);
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    /**
      * Isolated static accessor holding all direct {@code org.mtr.*} references so outer class
      * safely loads even when MTR is not installed.
      */
@@ -162,8 +177,9 @@ public final class MtrClientTelemetryBridge {
         private static List<StripStop> cachedStops = List.of();
         private static double cachedRouteTotalDistM = 0.0;
 
-        // Cached door side per (platformId) so block probes don't repeat needlessly
+        // Cached door side per (platformId, quantized heading) so reversing at a terminus immediately refreshes
         private static long cachedDoorPlatId = 0L;
+        private static int cachedDoorHeadingKey = Integer.MIN_VALUE;
         private static long cachedDoorProbeMs = 0L;
         private static DoorSide cachedDoorSide = DoorSide.UNKNOWN;
 
@@ -214,8 +230,49 @@ public final class MtrClientTelemetryBridge {
             cachedStops = List.of();
             cachedRouteTotalDistM = 0.0;
             cachedDoorPlatId = 0L;
+            cachedDoorHeadingKey = Integer.MIN_VALUE;
             cachedDoorProbeMs = 0L;
             cachedDoorSide = DoorSide.UNKNOWN;
+        }
+
+        static long findContainingStationId(double px, double py, double pz) {
+            MinecraftClientData data = MinecraftClientData.getInstance();
+            if (data == null || data.stations == null || data.stations.isEmpty()) {
+                return 0L;
+            }
+            Position pos = new Position((long) Math.floor(px), (long) Math.floor(py), (long) Math.floor(pz));
+            long bestId = 0L;
+            double bestDist = Double.POSITIVE_INFINITY;
+            for (Station st : data.stations) {
+                if (st == null || !st.inArea(pos)) {
+                    continue;
+                }
+                double minY = Double.POSITIVE_INFINITY;
+                double maxY = Double.NEGATIVE_INFINITY;
+                double minPlatDist = Double.POSITIVE_INFINITY;
+                if (st.savedRails != null) {
+                    for (Platform p : st.savedRails) {
+                        if (p == null) continue;
+                        Position mid = p.getMidPosition();
+                        if (mid == null) continue;
+                        double my = mid.getY();
+                        if (my < minY) minY = my;
+                        if (my > maxY) maxY = my;
+                        double d = Math.hypot(mid.getX() - px, mid.getZ() - pz) + Math.abs(my - py) * 2.0;
+                        if (d < minPlatDist) minPlatDist = d;
+                    }
+                }
+                boolean yOk = (minY > maxY) || (py >= minY - 12.0 && py <= maxY + 22.0);
+                if (!yOk) {
+                    continue;
+                }
+                double score = Double.isFinite(minPlatDist) ? minPlatDist : 0.0;
+                if (score < bestDist) {
+                    bestDist = score;
+                    bestId = st.getId();
+                }
+            }
+            return bestId;
         }
 
         static @Nullable LivePlatformInfo lookupPlatform(long platformId) {
@@ -445,7 +502,7 @@ public final class MtrClientTelemetryBridge {
             }
 
             // Client-side door side probe (Bus defaults RIGHT; trains probe perpendicular world blocks around arriving platform)
-            DoorSide doorSide = resolveDoorSide(mc, stripMode, stops, focusIdx, extra, nowMs);
+            DoorSide doorSide = resolveDoorSide(mc, stripMode, stops, focusIdx, extra, railProgress, nowMs);
 
             return new LiveTransitRideState(
                     true,
@@ -687,6 +744,7 @@ public final class MtrClientTelemetryBridge {
                 List<StripStop> stops,
                 int focusIdx,
                 VehicleExtraData extra,
+                double railProgress,
                 long nowMs
         ) {
             if (mode == StripTransportMode.BUS) {
@@ -699,38 +757,89 @@ public final class MtrClientTelemetryBridge {
             if (targetPlatId == 0L) {
                 return DoorSide.UNKNOWN;
             }
-            if (targetPlatId == cachedDoorPlatId && (nowMs - cachedDoorProbeMs) < 1500L && cachedDoorSide != DoorSide.UNKNOWN) {
-                return cachedDoorSide;
-            }
 
-            // Find platform PathData in immutablePath to get exact travel heading vector
-            double cx = 0.0, cy = 0.0, cz = 0.0;
-            double fwdX = 0.0, fwdZ = 0.0;
-            boolean found = false;
+            // Pick the active/upcoming PathData for targetPlatId (critical on turnback / shuttle routes that revisit a platform)
+            PathData bestPd = null;
+            double bestScore = Double.POSITIVE_INFINITY;
             if (extra.immutablePath != null) {
                 for (PathData pd : extra.immutablePath) {
-                    if (pd != null && pd.getSavedRailBaseId() == targetPlatId) {
-                        Position p1 = pd.getOrderedPosition1();
-                        Position p2 = pd.getOrderedPosition2();
-                        if (p1 != null && p2 != null) {
-                            cx = (p1.getX() + p2.getX()) * 0.5;
-                            cy = (p1.getY() + p2.getY()) * 0.5;
-                            cz = (p1.getZ() + p2.getZ()) * 0.5;
-                            double dx = p2.getX() - p1.getX();
-                            double dz = p2.getZ() - p1.getZ();
-                            double len = Math.hypot(dx, dz);
-                            if (len > 0.5) {
-                                fwdX = dx / len;
-                                fwdZ = dz / len;
-                                found = true;
-                                break;
-                            }
+                    if (pd == null || pd.getSavedRailBaseId() != targetPlatId) {
+                        continue;
+                    }
+                    if (!Double.isNaN(railProgress)) {
+                        double endDist = pd.getEndDistance();
+                        // Prefer upcoming/current segment (endDist >= railProgress - 4.0) with smallest endDist
+                        double score = endDist >= railProgress - 4.0
+                                ? (endDist - railProgress + 4.0)
+                                : (1e9 + (railProgress - endDist));
+                        if (score < bestScore) {
+                            bestScore = score;
+                            bestPd = pd;
                         }
+                    } else if (bestPd == null) {
+                        bestPd = pd;
                     }
                 }
             }
-            if (!found || mc.world == null) {
+            if (bestPd == null || mc.world == null) {
                 return DoorSide.UNKNOWN;
+            }
+
+            // Resolve true travel vector (startPosition -> endPosition), NEVER canonical getOrderedPosition1 -> 2!
+            // In MTR 4.0.5, PathData.getOrderedPosition1/2 are canonically sorted (min -> max), which flips 180 deg
+            // whenever pd.reversePositions == true (e.g. return leg after reversing at a terminus).
+            double cx = 0.0, cy = 0.0, cz = 0.0;
+            double fwdX = 0.0, fwdZ = 0.0;
+            boolean found = false;
+            double railLen = bestPd.getRailLength();
+            if (railLen > 0.5) {
+                try {
+                    Vector vStart = bestPd.getPosition(0.0);
+                    Vector vMid = bestPd.getPosition(railLen * 0.5);
+                    Vector vEnd = bestPd.getPosition(railLen);
+                    if (vStart != null && vMid != null && vEnd != null) {
+                        double dx = vEnd.x() - vStart.x();
+                        double dz = vEnd.z() - vStart.z();
+                        double len = Math.hypot(dx, dz);
+                        if (len > 0.5) {
+                            cx = vMid.x();
+                            cy = vMid.y();
+                            cz = vMid.z();
+                            fwdX = dx / len;
+                            fwdZ = dz / len;
+                            found = true;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!found) {
+                Position p1 = bestPd.getOrderedPosition1();
+                Position p2 = bestPd.getOrderedPosition2();
+                if (p1 != null && p2 != null) {
+                    cx = (p1.getX() + p2.getX()) * 0.5;
+                    cy = (p1.getY() + p2.getY()) * 0.5;
+                    cz = (p1.getZ() + p2.getZ()) * 0.5;
+                    double[] fwd = MtrStripMapModel.travelDirectionFromOrderedEndpoints(
+                            p1.getX(), p1.getZ(), p2.getX(), p2.getZ(), bestPd.reversePositions
+                    );
+                    if (Math.hypot(fwd[0], fwd[1]) > 0.5) {
+                        fwdX = fwd[0];
+                        fwdZ = fwd[1];
+                        found = true;
+                    }
+                }
+            }
+            if (!found) {
+                return DoorSide.UNKNOWN;
+            }
+
+            int headingKey = (int) Math.round(fwdX * 10.0) * 31 + (int) Math.round(fwdZ * 10.0);
+            if (targetPlatId == cachedDoorPlatId
+                    && headingKey == cachedDoorHeadingKey
+                    && (nowMs - cachedDoorProbeMs) < 1500L
+                    && cachedDoorSide != DoorSide.UNKNOWN) {
+                return cachedDoorSide;
             }
 
             // Check chunk is loaded before probing blocks
@@ -739,9 +848,10 @@ public final class MtrClientTelemetryBridge {
                 return DoorSide.UNKNOWN;
             }
 
-            // Right vector perpendicular to forward (fwdX, 0, fwdZ) in Minecraft XZ plane: (-fwdZ, 0, fwdX)
-            double rightX = -fwdZ;
-            double rightZ = fwdX;
+            // Right vector perpendicular to true travel forward (fwdX, 0, fwdZ) in Minecraft XZ plane: (-fwdZ, 0, fwdX)
+            double[] right = MtrStripMapModel.rightVectorXZ(fwdX, fwdZ);
+            double rightX = right[0];
+            double rightZ = right[1];
 
             int leftHits = 0;
             int rightHits = 0;
@@ -771,6 +881,7 @@ public final class MtrClientTelemetryBridge {
                 resolved = DoorSide.UNKNOWN;
             }
             cachedDoorPlatId = targetPlatId;
+            cachedDoorHeadingKey = headingKey;
             cachedDoorProbeMs = nowMs;
             cachedDoorSide = resolved;
             return resolved;

@@ -469,6 +469,21 @@ public final class NavSession {
             Integer nextDepartureSec,
             long nowMillis
     ) {
+        return update(px, py, pz, playerYawDeg, speedMps, inVehicle,
+                ridingMtrRouteId, nextMtrPlatformId, nextDepartureSec, null, nowMillis);
+    }
+
+    public NavGuidanceSnapshot update(
+            double px, double py, double pz,
+            float playerYawDeg,
+            double speedMps,
+            boolean inVehicle,
+            Long ridingMtrRouteId,
+            Long nextMtrPlatformId,
+            Integer nextDepartureSec,
+            Long currentMtrStationId,
+            long nowMillis
+    ) {
         NavRoute route = activeRoute();
         if (route == null || route.legs().isEmpty()) {
             lastSnapshot = NavGuidanceSnapshot.inactive();
@@ -526,7 +541,8 @@ public final class NavSession {
         }
 
         // Evaluate automatic stage & leg transitions
-        advanceMultiModalStages(legs, px, py, pz, speedMps, inVehicle, ridingMtrRouteId, nextMtrPlatformId, nextDepartureSec);
+        advanceMultiModalStages(legs, px, py, pz, speedMps, inVehicle,
+                ridingMtrRouteId, nextMtrPlatformId, nextDepartureSec, currentMtrStationId);
 
         // P1.2: Track live departure roll-forward for the locked boarding station (never switching stations!)
         if (lockedTransitLeg != null && stage != NavStage.ON_BOARD && nextDepartureSec != null) {
@@ -540,7 +556,7 @@ public final class NavSession {
             atRoadEnd = false;
             roadEndStandSinceMs = -1L;
             lastSnapshot = buildTransitSnapshot(route, legs, leg, px, py, pz,
-                    ridingMtrRouteId, nextMtrPlatformId, nextDepartureSec, nowMillis);
+                    ridingMtrRouteId, nextMtrPlatformId, nextDepartureSec, currentMtrStationId, nowMillis);
         } else {
             lastSnapshot = buildRoadSnapshot(route, legs, leg, finalDest, px, py, pz, playerYawDeg, speedMps, nowMillis);
         }
@@ -575,7 +591,8 @@ public final class NavSession {
             boolean inVehicle,
             Long ridingMtrRouteId,
             Long nextMtrPlatformId,
-            Integer nextDepartureSec
+            Integer nextDepartureSec,
+            Long currentMtrStationId
     ) {
         if (currentLegIndex >= legs.size()) {
             currentLegIndex = legs.size() - 1;
@@ -603,15 +620,36 @@ public final class NavSession {
             if (hasNextTransit) {
                 NavLeg nextTransit = legs.get(currentLegIndex + 1);
                 StationExit ex = leg.entryExit() != null ? leg.entryExit() : nextTransit.entryExit();
+                long boardStId = resolveTransitBoardStationId(nextTransit, ex);
+                double[] nextBoardPos = resolveBoardPlatformPos(nextTransit);
+
+                boolean slowOrOnFoot = !inVehicle || speedMps < 3.0;
+                boolean nearPlannedExit = false;
                 if (ex != null) {
                     double d2 = Math.hypot(px - ex.x(), pz - ex.z());
                     double dy = Math.abs(py - ex.y());
-                    if (d2 <= 18.0 && dy <= 10.0 && (!inVehicle || speedMps < 3.0 || d2 <= 10.0)) {
-                        currentLegIndex++;
-                        stage = NavStage.ENTERING_STATION;
-                        resetLegCursor();
-                        return;
-                    }
+                    nearPlannedExit = d2 <= 18.0 && dy <= 10.0 && (slowOrOnFoot || d2 <= 10.0);
+                }
+                boolean insideBoardStationLive = slowOrOnFoot
+                        && currentMtrStationId != null && currentMtrStationId != 0L
+                        && boardStId != 0L && currentMtrStationId == boardStId;
+                boolean insideBoardStationGraph = slowOrOnFoot
+                        && graph != null && boardStId != 0L
+                        && graph.isPlayerInsideStationArea(px, py, pz, boardStId);
+                boolean nearBoardPlatform = false;
+                boolean atBoardPlatformNow = false;
+                if (nextBoardPos != null) {
+                    double platH = Math.hypot(px - nextBoardPos[0], pz - nextBoardPos[2]);
+                    double platDy = Math.abs(py - nextBoardPos[1]);
+                    nearBoardPlatform = slowOrOnFoot && platH <= 32.0 && platDy <= 12.0;
+                    atBoardPlatformNow = slowOrOnFoot && platH <= 18.0 && platDy <= PlatformGuidanceInfo.LEVEL_DY_THRESHOLD;
+                }
+
+                if (nearPlannedExit || insideBoardStationLive || insideBoardStationGraph || nearBoardPlatform) {
+                    currentLegIndex++;
+                    stage = atBoardPlatformNow ? NavStage.WAITING_PLATFORM : NavStage.ENTERING_STATION;
+                    resetLegCursor();
+                    return;
                 }
                 stage = (leg.kind() == NavLeg.LegKind.DRIVE) ? NavStage.DRIVING_TO_EXIT : NavStage.WALKING_DIRECT;
             } else {
@@ -986,6 +1024,7 @@ public final class NavSession {
             Long ridingMtrRouteId,
             Long nextMtrPlatformId,
             Integer nextDepartureSec,
+            Long currentMtrStationId,
             long nowMillis
     ) {
         StationExit entryEx = leg.entryExit();
@@ -1043,12 +1082,13 @@ public final class NavSession {
             boolean pastExitMovingTowardPlatform = entryEx != null
                     && dist3dToPlat + 2.0 < distExitToPlat
                     && Math.hypot(px - entryEx.x(), pz - entryEx.z()) <= Math.max(40.0, distExitToPlat + 15.0);
-            long boardStId = entryEx != null ? entryEx.stationId()
-                    : (graph != null && leg.boardPlatformId() != 0L && graph.transitPlatformById(leg.boardPlatformId()) != null
-                    ? graph.transitPlatformById(leg.boardPlatformId()).stationId() : 0L);
-            boolean inStationArea = (graph != null && boardStId != 0L
+            long boardStId = resolveTransitBoardStationId(leg, entryEx);
+            boolean inStationArea = (currentMtrStationId != null && currentMtrStationId != 0L
+                    && boardStId != 0L && currentMtrStationId == boardStId)
+                    || (graph != null && boardStId != 0L
                     && graph.isPlayerInsideStationArea(px, py, pz, boardStId))
-                    || (entryEx != null && dist3dToPlat + 2.0 < distToExit && dist3dToPlat <= 60.0);
+                    || (entryEx != null && dist3dToPlat + 2.0 < distToExit && dist3dToPlat <= 60.0)
+                    || (boardPos != null && dist3dToPlat <= 32.0 && Math.abs(playerDy) <= 12.0);
             insideStation = isTransfer || entryEx == null || distToExit <= 14.0
                     || pastExitMovingTowardPlatform || inStationArea;
 
@@ -1204,6 +1244,22 @@ public final class NavSession {
                 passedMapIdx, chevrons, beaconXyz, beaconLabel,
                 platInfo
         );
+    }
+
+    private long resolveTransitBoardStationId(NavLeg transitLeg, StationExit entryEx) {
+        if (entryEx != null && entryEx.stationId() != 0L) {
+            return entryEx.stationId();
+        }
+        if (transitLeg != null && transitLeg.entryExit() != null && transitLeg.entryExit().stationId() != 0L) {
+            return transitLeg.entryExit().stationId();
+        }
+        if (graph != null && transitLeg != null && transitLeg.boardPlatformId() != 0L) {
+            TransitStop stop = graph.transitPlatformById(transitLeg.boardPlatformId());
+            if (stop != null && stop.stationId() != 0L) {
+                return stop.stationId();
+            }
+        }
+        return 0L;
     }
 
     private double[] resolveBoardPlatformPos(NavLeg leg) {

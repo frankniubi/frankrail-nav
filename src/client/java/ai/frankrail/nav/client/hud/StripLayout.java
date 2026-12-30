@@ -69,16 +69,28 @@ public final class StripLayout {
         return MINIMAP_REACH * Math.max(1, s + sizeModifier);
     }
 
+    /** Maximum pixel width for the centred top panel that still clears VoxelMap on both sides. */
+    public static int topMaxWidthPx(Viewport v) {
+        return Math.max(1, v.fbW - 2 * (v.minimapReachPx > 0 ? v.minimapReachPx + 16 : 8));
+    }
+
     /** Top panel: centred, clear of the minimap on both sides so it stays centred. Height is filled in later. */
     public static Frame top(Viewport v, int routeStops, int y) {
-        int free = v.fbW - 2 * (v.minimapReachPx > 0 ? v.minimapReachPx + 16 : 8);
+        int free = topMaxWidthPx(v);
         float k = unit(v.guiScale);
         int stops = Math.max(MIN_STOPS, Math.min(MAX_STOPS, routeStops));
         while (stops > MIN_STOPS && (stops * PITCH_MIN + 2 * SIDE) * k > free) {
             stops--;
         }
         float want = Math.max(4.2f, stops) * PITCH + 2 * SIDE;
-        int wPx = Math.round(Math.min(free, want * k));
+        return topWithWidthPx(v, stops, y, want * k);
+    }
+
+    /** Centred top panel expanded up to {@link #topMaxWidthPx(Viewport)} to accommodate wide interchange stations. */
+    public static Frame topWithWidthPx(Viewport v, int stops, int y, float wantWidthPx) {
+        int free = topMaxWidthPx(v);
+        float k = unit(v.guiScale);
+        int wPx = Math.round(Math.min(free, Math.max(1f, wantWidthPx)));
         int w = Math.max(1, wPx / v.guiScale);
         // Same parity as the window keeps the panel exactly centred.
         w -= (v.guiW() - w) & 1;

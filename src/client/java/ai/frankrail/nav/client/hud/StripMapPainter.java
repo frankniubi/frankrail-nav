@@ -105,22 +105,204 @@ public final class StripMapPainter {
         p.bezel(f.pxW(), f.pxH(), BEZEL, RADIUS);
     }
 
-    /** Metro, high speed and ferry: header row above a full-width line. */
+    /** Per-visible-stop column layout: variable widths expand around heavy interchange stations so zero badges truncate. */
+    private record StripCols(
+            int start,
+            int shown,
+            float[] colW,
+            float[] xs,
+            List<List<List<LineCode.Chip>>> chipRows,
+            int maxChipRows
+    ) {}
+
+    private static final float CHIP_H_DP = 18f;
+    private static final float CHIP_GAP_DP = 3f;
+    private static final float CHIP_ROW_STEP_DP = 21f;
+
+    private float chipMaxPx(int count, float k) {
+        return (count <= 2 ? 88f : 78f) * k;
+    }
+
+    private float singleRowChipsWidth(List<LineCode.Chip> all, float k) {
+        if (all.isEmpty()) {
+            return 0f;
+        }
+        float h = CHIP_H_DP * k;
+        float gap = CHIP_GAP_DP * k;
+        float maxC = chipMaxPx(all.size(), k);
+        float w = -gap;
+        for (LineCode.Chip c : all) {
+            w += Pen.chipWidth(c, h, maxC) + gap;
+        }
+        return Math.max(0f, w);
+    }
+
+    /** Packs ALL interchange chips into balanced horizontal rows fitting {@code maxRowW}; never drops a chip or emits "+N". */
+    private List<List<LineCode.Chip>> wrapAllChips(List<LineCode.Chip> all, float maxRowW, float h, float gap, float maxChip) {
+        if (all.isEmpty()) {
+            return List.of();
+        }
+        float[] widths = new float[all.size()];
+        float totalW = -gap;
+        for (int i = 0; i < all.size(); i++) {
+            widths[i] = Pen.chipWidth(all.get(i), h, maxChip);
+            totalW += widths[i] + gap;
+        }
+        if (totalW <= maxRowW || all.size() == 1) {
+            return List.of(all);
+        }
+        // Greedy pack to find minimum row count, then balance widths across rows for cleaner symmetry
+        List<List<LineCode.Chip>> rows = new ArrayList<>();
+        List<LineCode.Chip> cur = new ArrayList<>();
+        float curW = 0f;
+        for (int i = 0; i < all.size(); i++) {
+            float add = cur.isEmpty() ? widths[i] : (gap + widths[i]);
+            if (!cur.isEmpty() && curW + add > maxRowW) {
+                rows.add(cur);
+                cur = new ArrayList<>();
+                curW = 0f;
+                add = widths[i];
+            }
+            cur.add(all.get(i));
+            curW += add;
+        }
+        if (!cur.isEmpty()) {
+            rows.add(cur);
+        }
+        return rows;
+    }
+
+    private float desiredStopWidth(int stopIdx, float baseColW, float k, boolean chipRow) {
+        float need = baseColW;
+        if (!chipRow) {
+            return need;
+        }
+        boolean isTarget = guided && stopIdx == target;
+        if (isTarget) {
+            return need;
+        }
+        List<LineCode.Chip> all = chips(stops.get(stopIdx));
+        if (!all.isEmpty()) {
+            float rw = singleRowChipsWidth(all, k) + 16f * k;
+            if (rw > need) {
+                need = rw;
+            }
+        }
+        return need;
+    }
+
+    private StripCols buildStripColumns(int start, int shown, float left, float totalRoomW, float k, boolean chipRow) {
+        float[] colW = new float[shown];
+        float[] needW = new float[shown];
+        float minCol = Math.min(108f * k, totalRoomW / Math.max(1, shown));
+        float sumBase = 0f;
+        for (int i = 0; i < shown; i++) {
+            colW[i] = minCol;
+            sumBase += minCol;
+            needW[i] = desiredStopWidth(start + i, minCol, k, chipRow);
+        }
+        float extra = Math.max(0f, totalRoomW - sumBase);
+        // Pass 1: expand heavy interchange stations up to their full single-row chip width ("给这个站点拉全了")
+        float totalDeficit = 0f;
+        for (int i = 0; i < shown; i++) {
+            if (needW[i] > colW[i]) {
+                totalDeficit += (needW[i] - colW[i]);
+            }
+        }
+        if (extra > 0f && totalDeficit > 0f) {
+            float grantRatio = Math.min(1f, extra / totalDeficit);
+            float used = 0f;
+            for (int i = 0; i < shown; i++) {
+                if (needW[i] > colW[i]) {
+                    float add = (needW[i] - colW[i]) * grantRatio;
+                    colW[i] += add;
+                    used += add;
+                }
+            }
+            extra = Math.max(0f, extra - used);
+        }
+        // Pass 2: distribute remaining breathing room evenly across all columns
+        if (extra > 0f && shown > 0) {
+            float share = extra / shown;
+            for (int i = 0; i < shown; i++) {
+                colW[i] += share;
+            }
+        }
+
+        float[] xs = new float[shown];
+        float cursor = left;
+        List<List<List<LineCode.Chip>>> chipRows = new ArrayList<>(shown);
+        int maxRows = 0;
+        float h = CHIP_H_DP * k;
+        float gap = CHIP_GAP_DP * k;
+        for (int i = 0; i < shown; i++) {
+            xs[i] = Math.round(cursor + colW[i] / 2f);
+            cursor += colW[i];
+            int s = start + i;
+            if (!chipRow || (guided && s == target)) {
+                chipRows.add(List.of());
+            } else {
+                List<LineCode.Chip> all = chips(stops.get(s));
+                List<List<LineCode.Chip>> packed = wrapAllChips(all, Math.max(40f * k, colW[i] - 10f * k), h, gap, chipMaxPx(all.size(), k));
+                chipRows.add(packed);
+                if (packed.size() > maxRows) {
+                    maxRows = packed.size();
+                }
+            }
+        }
+        return new StripCols(start, shown, colW, xs, chipRows, maxRows);
+    }
+
+    /** Metro, high speed and ferry: header row above a full-width line. Heavy interchange stations expand to show all lines. */
     private Placed topStrip(Viewport v, int y) {
         Frame plan = StripLayout.top(v, stops.size(), y);
         float k = plan.k();
-        float pitch = (plan.pxW() - 2 * StripLayout.SIDE * k) / plan.stops();
-        Labels labels = new Labels(pitch - 12 * k, k, 2);
+        int freePx = StripLayout.topMaxWidthPx(v);
+        int capStops = plan.stops();
+        int shown = Math.min(capStops, stops.size());
+        int start = StripLayout.windowStart(stops.size(), focus, target, shown);
+
+        // Compute total single-row width needed for all visible stops (including full interchanges)
+        float needTotal = 2 * StripLayout.SIDE * k;
+        for (int i = 0; i < shown; i++) {
+            needTotal += desiredStopWidth(start + i, StripLayout.PITCH_MIN * k, k, true);
+        }
+        // If heavy interchanges need more width than freePx, drop shown stops (down to MIN_STOPS) so each hub gets full width
+        while (needTotal > freePx && shown > StripLayout.MIN_STOPS) {
+            shown--;
+            start = StripLayout.windowStart(stops.size(), focus, target, shown);
+            needTotal = 2 * StripLayout.SIDE * k;
+            for (int i = 0; i < shown; i++) {
+                needTotal += desiredStopWidth(start + i, StripLayout.PITCH_MIN * k, k, true);
+            }
+        }
+        // Expand panel up to freePx whenever interchanges want extra room
+        float targetPanelW = Math.max(plan.pxW(), Math.min(freePx, needTotal));
+        plan = StripLayout.topWithWidthPx(v, shown, y, targetPanelW);
+
+        float innerW = plan.pxW() - 2 * StripLayout.SIDE * k;
+        float defaultPitch = innerW / Math.max(1, shown);
+        float stripLeft = StripLayout.SIDE * k;
+        float stripRoomW = innerW;
+        if (shown < StripLayout.MIN_STOPS && stops.size() < StripLayout.MIN_STOPS) {
+            float wantInner = 0f;
+            for (int i = 0; i < shown; i++) {
+                wantInner += desiredStopWidth(start + i, StripLayout.PITCH * k, k, true);
+            }
+            stripRoomW = Math.min(innerW, Math.max(wantInner, shown * StripLayout.PITCH * k));
+            stripLeft = StripLayout.SIDE * k + (innerW - stripRoomW) / 2f;
+        }
+        StripCols cols = buildStripColumns(start, shown, stripLeft, stripRoomW, k, true);
+        Labels labels = new Labels(defaultPitch - 12 * k, k, 2, cols);
         boolean chips = anyInterchange() || guided;
         float drop = chips ? 0 : -13;
-        float h = 163 + drop + (labels.deep ? 16 : 0) + (guided ? GUIDE_H : 0);
+        float extraChipH = cols.maxChipRows > 1 ? (cols.maxChipRows - 1) * CHIP_ROW_STEP_DP : 0f;
+        float railDp = 94 + drop + extraChipH;
+        float h = 163 + drop + extraChipH + (labels.deep ? 16 : 0) + (guided ? GUIDE_H : 0);
         open(plan.withHeightPx(h * k), top(), bottom(), 0, guided ? GUIDE_H : 0);
 
         header(p.u(14), f.pxW() - p.u(14));
-        int start = StripLayout.windowStart(stops.size(), focus, target, f.stops());
-        int shown = Math.min(f.stops(), stops.size());
-        float left = StripLayout.SIDE * k + (f.stops() - shown) * pitch / 2;
-        strip(start, shown, left, pitch, 94 + drop, 0, f.pxW(), labels, true);
+        strip(cols, railDp, 0, f.pxW(), labels, true);
         if (guided) {
             guide(f.pxH() - p.u(GUIDE_H + BEZEL), 0, f.pxW());
         }
@@ -131,21 +313,45 @@ public final class StripMapPainter {
     private Placed topBoard(Viewport v, int y) {
         Frame plan = StripLayout.top(v, 6, y);
         float k = plan.k();
+        int freePx = StripLayout.topMaxWidthPx(v);
         float board = Math.max(236 * k, plan.pxW() * 0.29f);
-        float room = plan.pxW() - board - StripLayout.SIDE * k;
         int ahead = Math.max(0, stops.size() - 1 - focus);
-        int cols = Math.max(2, Math.min(Math.min(4, Math.max(2, ahead)), (int) (room / (StripLayout.PITCH_MIN * k))));
-        float pitch = room / cols;
-        Labels labels = new Labels(pitch - 12 * k, k, 2);
-        float h = 163 + (labels.deep ? 16 : 0) + (guided ? GUIDE_H : 0);
+        int start = Math.min(focus + 1, stops.size() - 1);
+
+        // Expand panel up to freePx if upcoming stops carry wide interchanges
+        float availRight = freePx - board - StripLayout.SIDE * k;
+        int cols = Math.max(2, Math.min(Math.min(4, Math.max(2, ahead)), (int) (availRight / (StripLayout.PITCH_MIN * k))));
+        int shown = Math.min(cols, ahead);
+        float needRight = 0f;
+        for (int i = 0; i < shown; i++) {
+            needRight += desiredStopWidth(start + i, StripLayout.PITCH_MIN * k, k, true);
+        }
+        while (shown > 2 && needRight > availRight) {
+            shown--;
+            needRight = 0f;
+            for (int i = 0; i < shown; i++) {
+                needRight += desiredStopWidth(start + i, StripLayout.PITCH_MIN * k, k, true);
+            }
+        }
+        float wantW = Math.max(plan.pxW(), Math.min(freePx, board + needRight + StripLayout.SIDE * k));
+        plan = StripLayout.topWithWidthPx(v, Math.max(shown, 2), y, wantW);
+        float room = plan.pxW() - board - StripLayout.SIDE * k;
+
+        StripCols stripCols = shown > 0 ? buildStripColumns(start, shown, board, room, k, true) : null;
+        Labels labels = new Labels((room / Math.max(1, shown)) - 12 * k, k, 2, stripCols);
+        // Check if nextStopBoard's focus stop wraps its own interchanges onto multiple rows
+        List<LineCode.Chip> focusChips = chips(stops.get(focus));
+        List<List<LineCode.Chip>> focusChipRows = wrapAllChips(focusChips, board - 30f * k, 19f * k, 5f * k, 84f * k);
+        float boardExtraH = focusChipRows.size() > 1 ? (focusChipRows.size() - 1) * 23f : 0f;
+        float stripExtraH = (stripCols != null && stripCols.maxChipRows > 1) ? (stripCols.maxChipRows - 1) * CHIP_ROW_STEP_DP : 0f;
+        float extraH = Math.max(boardExtraH, stripExtraH);
+        float h = 163 + extraH + (labels.deep ? 16 : 0) + (guided ? GUIDE_H : 0);
         open(plan.withHeightPx(h * k), top(), bottom(), board, guided ? GUIDE_H : 0);
 
-        nextStopBoard(board);
+        nextStopBoard(board, focusChipRows);
         header(board + p.u(14), f.pxW() - p.u(14));
-        int start = Math.min(focus + 1, stops.size() - 1);
-        int shown = Math.min(cols, ahead);
-        if (shown > 0) {
-            strip(start, shown, board, pitch, 94, board, f.pxW(), labels, true);
+        if (stripCols != null && shown > 0) {
+            strip(stripCols, 94 + stripExtraH, board, f.pxW(), labels, true);
         } else {
             HudType.Line z = p.line("终点站", 20);
             HudType.Line e = p.line("Last stop", 15);
@@ -158,7 +364,7 @@ public final class StripMapPainter {
         return new Placed(f, scene);
     }
 
-    private void nextStopBoard(float w) {
+    private void nextStopBoard(float w, List<List<LineCode.Chip>> chipRows) {
         boolean bus = mode == StripTransportMode.BUS;
         int main = bus ? 0xFFB52E : HudInk.INK;
         int soft = bus ? 0xD8A24A : 0x4A3C00;
@@ -175,27 +381,22 @@ public final class StripMapPainter {
             stopLamp(w - p.u(14), p.u(23));
         }
 
-        List<LineCode.Chip> chips = chips(s);
         Label l = StripLayout.label(s.nameZh(), s.nameEn(), p.u(zhFirst ? 30 : 27), p.u(zhFirst ? 18 : 20), p.u(17), p.u(14), maxW, 2);
-        float base = p.u(chips.isEmpty() ? 80 : 72) - (l.en().size() > 1 ? p.u(6) : 0);
+        float base = p.u(chipRows.isEmpty() ? 80 : 72) - (l.en().size() > 1 ? p.u(6) : 0);
         p.plain(l.zh(), x, base, main);
         float ey = base + p.u(24);
         for (HudType.Line e : l.en()) {
             p.plain(e, x, ey, main);
             ey += p.u(19);
         }
-        if (!chips.isEmpty()) {
-            float cx = x;
+        if (!chipRows.isEmpty()) {
             float cy = Math.max(ey - p.u(10), p.u(108));
-            int n = 0;
-            for (LineCode.Chip c : chips) {
-                float cw = Pen.chipWidth(c, p.u(19), p.u(84));
-                if (n == 4 || cx + cw > x + maxW) {
-                    break;
+            for (List<LineCode.Chip> row : chipRows) {
+                float cx = x;
+                for (LineCode.Chip c : row) {
+                    cx += p.chip(c, cx, cy, p.u(19), p.u(84), false) + p.u(5);
                 }
-                p.chip(c, cx, cy, p.u(19), p.u(84), false);
-                cx += cw + p.u(5);
-                n++;
+                cy += p.u(23);
             }
         }
     }
@@ -434,14 +635,18 @@ public final class StripMapPainter {
 
     // ---- the line ----
 
-    /** Labels for every stop at one size, so the panel keeps its height for the whole trip. */
+    /** Labels fitted strictly to each stop's allocated column width. */
     private final class Labels {
         final Label[] near = new Label[stops.size()];
         final Label[] big = new Label[stops.size()];
         boolean deep;
 
-        Labels(float maxW, float k, int maxLines) {
+        Labels(float defaultMaxW, float k, int maxLines, StripCols cols) {
             for (int i = 0; i < stops.size(); i++) {
+                float maxW = defaultMaxW;
+                if (cols != null && i >= cols.start && i < cols.start + cols.shown) {
+                    maxW = Math.max(48f * k, cols.colW[i - cols.start] - 12f * k);
+                }
                 StripStop s = stops.get(i);
                 near[i] = StripLayout.label(s.nameZh(), s.nameEn(), (zhFirst ? 20 : 18) * k, (zhFirst ? 14 : 16) * k, (zhFirst ? 14 : 15) * k, 13 * k, maxW, maxLines);
                 big[i] = StripLayout.label(s.nameZh(), s.nameEn(), (zhFirst ? 25 : 22) * k, (zhFirst ? 16 : 18) * k, (zhFirst ? 14 : 15) * k, 13 * k, maxW, maxLines);
@@ -466,20 +671,20 @@ public final class StripMapPainter {
         return n.isEmpty() || "#".equals(n) ? "–" : n;
     }
 
-    private void strip(int start, int shown, float left, float pitch, float railDp, float clipL, float clipR, Labels labels, boolean chipRow) {
+    private void strip(StripCols cols, float railDp, float clipL, float clipR, Labels labels, boolean chipRow) {
+        int start = cols.start;
+        int shown = cols.shown;
+        float[] xs = cols.xs;
         float cy = Math.round(p.u(railDp));
-        float[] xs = new float[shown];
-        for (int i = 0; i < shown; i++) {
-            xs[i] = Math.round(left + pitch * (i + 0.5f));
-        }
         boolean moreLeft = start > 0;
         boolean moreRight = start + shown < stops.size() || ride.circular();
         int focusAt = focus - start;
         float inset = p.u(BEZEL);
 
         if (focusAt >= 0 && focusAt < shown) {
-            float w = pitch - p.u(4);
-            float top = p.u(railDp - 41);
+            float w = cols.colW[focusAt] - p.u(4);
+            float chipExtraPx = cols.maxChipRows > 1 ? p.u((cols.maxChipRows - 1) * CHIP_ROW_STEP_DP) : 0f;
+            float top = p.u(railDp - 41) - chipExtraPx;
             float bot = f.pxH() - p.u(BEZEL + 5) - (guided ? p.u(GUIDE_H) : 0);
             spot(xs[focusAt] - w / 2, top, w, bot - top);
         }
@@ -508,9 +713,9 @@ public final class StripMapPainter {
             boolean isTarget = guided && s == target;
             if (chipRow) {
                 if (isTarget) {
-                    flag(xs[i], cy, pitch, s);
+                    flag(xs[i], cy, cols.colW[i], s);
                 } else {
-                    plug(xs[i], cy, pitch, s, passed);
+                    plug(xs[i], cy, s, passed, cols.chipRows.get(i));
                 }
             }
             node(xs[i], cy, s, passed, isTarget);
@@ -727,45 +932,33 @@ public final class StripMapPainter {
         return out;
     }
 
-    /** Interchange lines plug in from above, each as a chip in its own colour. */
-    private void plug(float x, float cy, float pitch, int i, boolean passed) {
-        List<LineCode.Chip> all = chips(stops.get(i));
-        if (all.isEmpty()) {
+    /** Interchange lines plug in from above, showing EVERY line in full (never truncating to "+N"). */
+    private void plug(float x, float cy, int stopIdx, boolean passed, List<List<LineCode.Chip>> rows) {
+        if (rows == null || rows.isEmpty()) {
             return;
         }
-        float h = p.u(18);
-        float gap = p.u(3);
-        float room = pitch - p.u(14);
-        int n = all.size();
-        float maxChip = p.u(n <= 2 ? 88 : 78);
-        List<LineCode.Chip> use = new ArrayList<>();
-        float w = 0;
-        HudType.Line more = null;
-        for (int count = Math.min(3, n); count > 0; count--) {
-            use = all.subList(0, count);
-            w = -gap;
-            for (LineCode.Chip c : use) {
-                w += Pen.chipWidth(c, h, maxChip) + gap;
-            }
-            more = count < n ? p.line("+" + (n - count), 13) : null;
-            if (more != null) {
-                w += gap + more.width;
-            }
-            if (w <= room) {
-                break;
-            }
-        }
+        List<LineCode.Chip> all = chips(stops.get(stopIdx));
+        float h = p.u(CHIP_H_DP);
+        float gap = p.u(CHIP_GAP_DP);
+        float maxChip = chipMaxPx(all.size(), p.k);
         float bottom = cy - p.u(17.5);
-        float left = Math.round(x - w / 2);
-        if (n == 1) {
-            p.mark(Pen.rr(x - p.u(4.5), bottom - 1, p.u(9), cy - bottom + 1, 0), passed ? HudInk.mix(use.get(0).rgb(), 0xC4CCD6, 0.62f) : use.get(0).rgb());
+        if (all.size() == 1) {
+            p.mark(Pen.rr(x - p.u(4.5), bottom - 1, p.u(9), cy - bottom + 1, 0),
+                    passed ? HudInk.mix(all.get(0).rgb(), 0xC4CCD6, 0.62f) : all.get(0).rgb());
         }
-        float cx = left;
-        for (LineCode.Chip c : use) {
-            cx += p.chip(c, cx, bottom - h, h, maxChip, passed) + gap;
-        }
-        if (more != null) {
-            p.text(more, cx + p.u(1), bottom - p.u(4.4), passed ? ink.passedInk() : HudInk.INK_SOFT);
+        // Draw rows from bottom row upward so the primary row anchors directly above the station node
+        for (int r = 0; r < rows.size(); r++) {
+            List<LineCode.Chip> row = rows.get(r);
+            if (row.isEmpty()) continue;
+            float rw = -gap;
+            for (LineCode.Chip c : row) {
+                rw += Pen.chipWidth(c, h, maxChip) + gap;
+            }
+            float rowBottom = bottom - r * p.u(CHIP_ROW_STEP_DP);
+            float cx = Math.round(x - rw / 2f);
+            for (LineCode.Chip c : row) {
+                cx += p.chip(c, cx, rowBottom - h, h, maxChip, passed) + gap;
+            }
         }
     }
 
@@ -1099,9 +1292,59 @@ public final class StripMapPainter {
         return new StripMapPainter(ride, nav, zhFirst, ink).cornerCard(v);
     }
 
+    private record CornerRowPlan(boolean inlineChips, List<List<LineCode.Chip>> chipRows, float heightDp) {}
+
+    private List<CornerRowPlan> planCornerRows(int start, int rows, float cardPxW, float k) {
+        float nameX = (platformNodes() ? 66f : 50f) * k;
+        float right = cardPxW - 14f * k;
+        float ch = 18f * k;
+        float gap = 3f * k;
+        float maxC = CHIP_MAX * k;
+        List<CornerRowPlan> out = new ArrayList<>(rows);
+        for (int i = 0; i < rows; i++) {
+            int s = start + i;
+            StripStop st = stops.get(s);
+            boolean now = s == focus;
+            float baseDp = now ? FOCUS_ROW : ROW;
+            List<LineCode.Chip> all = chips(st);
+            if (all.isEmpty()) {
+                out.add(new CornerRowPlan(true, List.of(), baseDp));
+                continue;
+            }
+            float natural = Math.max(
+                    HudType.line(st.nameZh(), (now ? (zhFirst ? 22 : 20) : (zhFirst ? 18 : 16)) * k).width,
+                    HudType.line(st.nameEn(), (now ? (zhFirst ? 15 : 17) : (zhFirst ? 13 : 14)) * k).width
+            );
+            float limit = nameX + Math.min(natural, (right - nameX) * 0.68f) + 6f * k;
+            float allW = -gap;
+            for (LineCode.Chip c : all) {
+                allW += Pen.chipWidth(c, ch, maxC) + gap;
+            }
+            if (right - allW >= limit) {
+                out.add(new CornerRowPlan(true, List.of(all), baseDp));
+            } else {
+                // Expand this station row height to display ALL interchange chips cleanly below the station name
+                List<List<LineCode.Chip>> wrapped = wrapAllChips(all, Math.max(60f * k, right - nameX), ch, gap, maxC);
+                float extraDp = wrapped.size() * 21f + 4f;
+                out.add(new CornerRowPlan(false, wrapped, baseDp + extraDp));
+            }
+        }
+        return out;
+    }
+
+    private float cornerLadderHeightDp(int start, List<CornerRowPlan> plans) {
+        boolean hop = start < focus;
+        float sum = hop ? HOP : 0f;
+        for (CornerRowPlan rp : plans) {
+            sum += rp.heightDp();
+        }
+        return sum;
+    }
+
     private Placed cornerCard(Viewport v) {
         float k = StripLayout.unit(v.guiScale());
         StripLayout.Slot slot = StripLayout.corner(v, ride.driverHoldingKey());
+        float cardPxW = slot.w() * v.guiScale();
         float guide = guided ? 92 : 0;
         float room = slot.room() * v.guiScale() / k;
         float status = mode == StripTransportMode.AIRPLANE ? 0 : 42;
@@ -1109,10 +1352,14 @@ public final class StripMapPainter {
         // Small windows: a drawn profile gives way to the plain list, then the list shortens, then the status row goes.
         boolean picture = art > 0 && 66 + status + art + guide <= room;
         int rows = Math.min(stops.size(), 5);
-        while (!picture && rows > 2 && 66 + status + ladderHeight(rows) + guide > room) {
+        int start = StripLayout.windowStart(stops.size(), focus, target, rows);
+        List<CornerRowPlan> rowPlans = picture ? List.of() : planCornerRows(start, rows, cardPxW, k);
+        while (!picture && rows > 2 && 66 + status + cornerLadderHeightDp(start, rowPlans) + guide > room) {
             rows--;
+            start = StripLayout.windowStart(stops.size(), focus, target, rows);
+            rowPlans = planCornerRows(start, rows, cardPxW, k);
         }
-        float body = picture ? art : ladderHeight(rows);
+        float body = picture ? art : cornerLadderHeightDp(start, rowPlans);
         if (66 + status + body + guide > room) {
             status = 0;
         }
@@ -1133,7 +1380,7 @@ public final class StripMapPainter {
             y += p.u(status);
         }
         if (!picture) {
-            ladder(y, rows);
+            ladder(y, start, rows, rowPlans);
         } else if (mode == StripTransportMode.CABLE_CAR) {
             cornerCable(y);
         } else {
@@ -1143,11 +1390,6 @@ public final class StripMapPainter {
             cornerGuide(f.pxH() - p.u(92 + BEZEL));
         }
         return new Placed(f, scene);
-    }
-
-    private float ladderHeight(int rows) {
-        boolean hop = StripLayout.windowStart(stops.size(), focus, target, rows) < focus;
-        return rows * ROW + (FOCUS_ROW - ROW) + (hop ? HOP : 0);
     }
 
     private static final float CHIP_MAX = 86;
@@ -1197,29 +1439,33 @@ public final class StripMapPainter {
         p.text(p.line(cap.en(), 13), x, y + p.u(33), HudInk.INK_SOFT);
     }
 
-    private void ladder(float y, int rows) {
-        int start = StripLayout.windowStart(stops.size(), focus, target, rows);
+    private void ladder(float y, int start, int rows, List<CornerRowPlan> rowPlans) {
         float rail = p.u(platformNodes() ? 34 : 27);
         float nameX = p.u(platformNodes() ? 66 : 50);
         float[] cy = new float[rows];
         float[] top = new float[rows];
+        float[] rowH = new float[rows];
         float at = y;
         for (int i = 0; i < rows; i++) {
-            float h = p.u(start + i == focus ? FOCUS_ROW : ROW);
+            CornerRowPlan rp = rowPlans.get(i);
+            float baseH = p.u(start + i == focus ? FOCUS_ROW : ROW);
+            float h = p.u(rp.heightDp());
             if (start + i == focus && i > 0) {
                 // The train runs here.
                 at += p.u(HOP);
             }
             top[i] = at;
-            cy[i] = Math.round(at + h / 2);
+            rowH[i] = h;
+            cy[i] = Math.round(at + baseH / 2f);
             at += h;
         }
         int focusAt = focus - start;
         if (focusAt >= 0 && focusAt < rows) {
-            spot(p.u(7), top[focusAt] + 1, f.pxW() - p.u(14), p.u(FOCUS_ROW) - 2);
+            spot(p.u(7), top[focusAt] + 1, f.pxW() - p.u(14), rowH[focusAt] - 2);
         }
         if (guided && target > focus && target - start < rows) {
-            p.fill(Pen.rr(p.u(7), top[target - start] + 1, f.pxW() - p.u(14), p.u(ROW) - 2, p.u(7)), HudInk.rgba(HudInk.GUIDE_PALE, 0.95f));
+            int ti = target - start;
+            p.fill(Pen.rr(p.u(7), top[ti] + 1, f.pxW() - p.u(14), rowH[ti] - 2, p.u(7)), HudInk.rgba(HudInk.GUIDE_PALE, 0.95f));
         }
 
         float bar = p.u(mode == StripTransportMode.LIGHT_RAIL ? 8 : 10);
@@ -1256,6 +1502,7 @@ public final class StripMapPainter {
         for (int i = 0; i < rows; i++) {
             int s = start + i;
             StripStop st = stops.get(s);
+            CornerRowPlan rp = rowPlans.get(i);
             boolean gone = s < focus;
             boolean now = s == focus;
             boolean goal = guided && s == target;
@@ -1263,42 +1510,34 @@ public final class StripMapPainter {
 
             float right = f.pxW() - p.u(14);
             float ch = p.u(18);
-            List<LineCode.Chip> chips = chips(st);
-            int max = Math.min(3, chips.size());
-            float natural = Math.max(p.line(st.nameZh(), now ? (zhFirst ? 22 : 20) : (zhFirst ? 18 : 16)).width,
-                    p.line(st.nameEn(), now ? (zhFirst ? 15 : 17) : (zhFirst ? 13 : 14)).width);
-            float limit = nameX + Math.min(natural, (right - nameX) * 0.74f) + p.u(6);
             float cx = right;
-            if (chips.size() > max) {
-                HudType.Line more = p.line("+" + (chips.size() - max), 13);
-                p.textEnd(more, cx, cy[i] + p.u(5), gone ? ink.passedInk() : HudInk.INK_SOFT);
-                cx -= more.width + p.u(4);
+            if (rp.inlineChips() && !rp.chipRows().isEmpty()) {
+                List<LineCode.Chip> use = rp.chipRows().get(0);
+                for (int j = use.size() - 1; j >= 0; j--) {
+                    float cw = Pen.chipWidth(use.get(j), ch, p.u(CHIP_MAX));
+                    p.chip(use.get(j), cx - cw, cy[i] - ch / 2, ch, p.u(CHIP_MAX), gone);
+                    cx -= cw + p.u(3);
+                }
             }
-            List<LineCode.Chip> use = new ArrayList<>(chips.subList(0, max));
-            while (!use.isEmpty() && cx - widthOf(use, ch) < limit) {
-                use.remove(use.size() - 1);
-            }
-            for (int j = use.size() - 1; j >= 0; j--) {
-                float cw = Pen.chipWidth(use.get(j), ch, p.u(CHIP_MAX));
-                p.chip(use.get(j), cx - cw, cy[i] - ch / 2, ch, p.u(CHIP_MAX), gone);
-                cx -= cw + p.u(3);
-            }
-            float room = cx - nameX - p.u(5);
+            float room = Math.max(p.u(40), cx - nameX - p.u(5));
             HudType.Line z = p.fit(st.nameZh(), now ? (zhFirst ? 22 : 20) : (zhFirst ? 18 : 16), 14, room);
             HudType.Line e = p.fit(st.nameEn(), now ? (zhFirst ? 15 : 17) : (zhFirst ? 13 : 14), 13, room);
             int c1 = gone ? ink.passedInk() : HudInk.INK;
             int c2 = gone ? ink.passedInk() : HudInk.INK_SOFT;
-            p.text(z, nameX, cy[i] - p.u(now ? 1 : 1), c1);
+            p.text(z, nameX, cy[i] - p.u(1), c1);
             p.text(e, nameX, cy[i] + p.u(now ? 16.5 : 14.5), c2);
-        }
-    }
 
-    private float widthOf(List<LineCode.Chip> chips, float h) {
-        float w = 0;
-        for (LineCode.Chip c : chips) {
-            w += Pen.chipWidth(c, h, p.u(CHIP_MAX)) + p.u(3);
+            if (!rp.inlineChips() && !rp.chipRows().isEmpty()) {
+                float chipY = cy[i] + p.u(now ? 22 : 20);
+                for (List<LineCode.Chip> cRow : rp.chipRows()) {
+                    float rx = nameX;
+                    for (LineCode.Chip c : cRow) {
+                        rx += p.chip(c, rx, chipY, ch, p.u(CHIP_MAX), gone) + p.u(3);
+                    }
+                    chipY += p.u(21);
+                }
+            }
         }
-        return w;
     }
 
     private void post(float x, float y0, float y1, float w, boolean passed) {

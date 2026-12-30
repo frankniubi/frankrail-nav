@@ -1188,6 +1188,9 @@ public final class ClientNavState implements StripMapPrefs {
                         effNextPlatformId = focusStop.platformId();
                     }
                 }
+                long liveMtrStationId = (!inVehicle && !ridingMtrClient)
+                        ? MtrClientTelemetryBridge.findContainingStationId(px, py, pz)
+                        : 0L;
                 NavGuidanceSnapshot snap = localSession.update(
                         px, py, pz,
                         effectiveYaw,
@@ -1196,6 +1199,7 @@ public final class ClientNavState implements StripMapPrefs {
                         effRidingRouteId,
                         effNextPlatformId,
                         serverNextDepartureSec,
+                        liveMtrStationId != 0L ? liveMtrStationId : null,
                         now
                 );
                 this.localSnapshot = snap;
@@ -1984,11 +1988,15 @@ public final class ClientNavState implements StripMapPrefs {
                     // Note: reconcileServerPush already updated replaceRoutes/selectRoute/setPaused if localSession existed!
                     if (!srvPaused && mc != null && mc.player != null) {
                         float yaw = effectiveHeadingYaw(mc.player, 1.0f);
+                        long liveSt = !mc.player.hasVehicle()
+                                ? MtrClientTelemetryBridge.findContainingStationId(mc.player.getX(), mc.player.getY(), mc.player.getZ())
+                                : 0L;
                         this.localSnapshot = this.localSession.update(
                                 mc.player.getX(), mc.player.getY(), mc.player.getZ(),
                                 yaw, Math.max(0.0, smoothedSpeedMps),
                                 mc.player.hasVehicle(), serverRidingRouteId,
-                                serverNextPlatformId, serverNextDepartureSec, nowMs
+                                serverNextPlatformId, serverNextDepartureSec,
+                                liveSt != 0L ? liveSt : null, nowMs
                         );
                     }
                 } else if (!this.candidates.isEmpty()) {
