@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>傅铁路网编辑台 · FrankRail Road Atlas</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='8' fill='%231D4ED8'/%3E%3Cpath d='M6 20C9 14 13 13 17 11C19.5 9.8 21 8.5 22 6.5' stroke='%23FBBF24' stroke-width='2.8' stroke-linecap='round' fill='none'/%3E%3Cpath d='M7.5 9.5C11.5 11.5 15.5 15.5 20.5 20.5' stroke='%23FFFFFF' stroke-width='2.2' stroke-linecap='round' fill='none'/%3E%3Ccircle cx='14' cy='13.5' r='2.3' fill='%23FFFFFF' stroke='%231D4ED8' stroke-width='1.3'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./static/style.css?v=20261230-web1" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header Bar -->
+    <header class="topbar">
+      <div class="brand-group">
+        <button id="btnToggleSidebar" class="icon-btn" title="收起或展开道路目录" aria-label="收起或展开道路目录">
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <path d="M3 5h14M3 10h14M3 15h14"/>
+          </svg>
+        </button>
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+            <rect width="28" height="28" rx="8" fill="#1D4ED8"/>
+            <path d="M6 20C9 14 13 13 17 11C19.5 9.8 21 8.5 22 6.5" stroke="#FBBF24" stroke-width="2.8" stroke-linecap="round"/>
+            <path d="M7.5 9.5C11.5 11.5 15.5 15.5 20.5 20.5" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/>
+            <circle cx="14" cy="13.5" r="2.3" fill="#FFFFFF" stroke="#1D4ED8" stroke-width="1.3"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">傅铁路网编辑台</span>
+          <span class="brand-sub">FrankRail Road Atlas</span>
+        </div>
+        <span id="readonlyBadge" class="readonly-pill hidden">只读浏览模式</span>
+        <button id="btnAuthToggle" class="auth-pill locked hidden" type="button" title="输入管理员编辑口令以开启编辑">
+          <svg id="authIconLock" viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="9" width="12" height="8" rx="2"/><path d="M7 9V6.5a3 3 0 0 1 6 0V9"/>
+          </svg>
+          <svg id="authIconUnlock" class="hidden" viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="9" width="12" height="8" rx="2"/><path d="M7 9V6.5a3 3 0 0 1 5.6-1.5"/>
+          </svg>
+          <span id="authPillText">解锁编辑</span>
+        </button>
+      </div>
+
+      <nav class="region-bar" id="regionBar" aria-label="快速跳转片区">
+        <!-- Populated dynamically with exact centroids -->
+      </nav>
+
+      <div class="topbar-actions">
+        <div class="history-group">
+          <button id="btnUndo" class="icon-btn" title="撤销 (Ctrl+Z)" aria-label="撤销" disabled>
+            <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M7 6L3.5 9.5L7 13"/><path d="M4 9.5h8.2a4.3 4.3 0 1 1 0 8.6H9"/>
+            </svg>
+          </button>
+          <button id="btnRedo" class="icon-btn" title="重做 (Ctrl+Y)" aria-label="重做" disabled>
+            <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M13 6l3.5 3.5L13 13"/><path d="M16 9.5H7.8a4.3 4.3 0 1 0 0 8.6H11"/>
+            </svg>
+          </button>
+        </div>
+
+        <button id="pendingBadge" class="pending-badge zero" title="点击查看已修改路段">
+          <span class="dot"></span>
+          <span id="pendingBadgeText">已修改 0 条</span>
+        </button>
+
+        <button id="btnCompile" class="btn btn-secondary" title="将当前路名修改写入本地导航图谱">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 13.5V16a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-2.5"/><path d="M10 3v9.5"/><path d="M6.5 9.5L10 13l3.5-3.5"/>
+          </svg>
+          <span>应用到本地图谱</span>
+        </button>
+
+        <button id="btnPublish" class="btn btn-primary" title="热更新至线上游戏服务器（无需重启）">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 16V4"/><path d="M5.5 8.5L10 4l4.5 4.5"/><path d="M4 16h12"/>
+          </svg>
+          <span>同步至线上游戏服</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workbench -->
+    <div class="workbench">
+      <!-- Left Sidebar: Search, Filters & Road Directory -->
+      <aside id="leftSidebar" class="left-sidebar">
+        <div class="search-panel">
+          <div class="search-input-wrap">
+            <svg class="search-icon" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+              <circle cx="9" cy="9" r="5.8"/><path d="M13.5 13.5L17 17"/>
+            </svg>
+            <input
+              id="searchInput"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="搜索中英文路名、拼音、编号或坐标 X Z"
+              aria-label="搜索道路或坐标"
+            />
+            <kbd class="kbd-hint" id="searchKbdHint">/</kbd>
+            <button id="btnClearSearch" class="clear-btn hidden" title="清空搜索" aria-label="清空搜索">×</button>
+          </div>
+
+          <div class="filter-pills" id="filterPills" role="tablist" aria-label="筛选条件">
+            <button class="pill active" data-filter="all">全部</button>
+            <button class="pill" data-filter="modified">已修改 <span class="pill-count" id="cntModified">0</span></button>
+            <button class="pill" data-filter="proposed">自动命名</button>
+            <button class="pill" data-filter="elevated">仅看高架</button>
+            <button class="pill" data-filter="unnamed">未命名</button>
+            <button class="pill" data-filter="hidden">已隐藏 <span class="pill-count" id="cntHidden">0</span></button>
+          </div>
+
+          <div class="list-toolbar">
+            <span id="listSummary" class="list-summary">正在载入全服路网…</span>
+            <label class="inline-toggle" title="只显示当前地图窗口内的道路">
+              <input type="checkbox" id="chkViewportOnly" />
+              <span>仅看当前视野</span>
+            </label>
+          </div>
+        </div>
+
+        <div id="roadListScroll" class="road-list-scroll">
+          <div id="coordJumpSlot"></div>
+          <div id="stationHitsSlot"></div>
+          <div id="roadListItems" class="road-list-items"></div>
+          <button id="btnLoadMore" class="load-more-btn hidden">加载更多道路</button>
+        </div>
+      </aside>
+
+      <!-- Center Map Viewport -->
+      <main class="map-stage" id="mapStage">
+        <canvas id="mapCanvas" aria-label="傅铁路网交互地图"></canvas>
+
+        <!-- Loading Overlay -->
+        <div id="loadingOverlay" class="loading-overlay">
+          <div class="loading-card">
+            <div class="spinner"></div>
+            <div class="loading-title">正在载入傅铁路网地图</div>
+            <div id="loadingSub" class="loading-sub">准备全服道路几何与轨道交通参考层…</div>
+          </div>
+        </div>
+
+        <!-- Hover Tooltip -->
+        <div id="hoverTooltip" class="hover-tooltip hidden"></div>
+
+        <!-- Floating Top-Left Layer Controls -->
+        <div class="map-layer-bar">
+          <button id="btnLayerTransit" class="layer-chip active" title="切换轨道交通车站与线路参考层">
+            <span class="chip-dot transit"></span>
+            <span>轨道交通</span>
+          </button>
+          <button id="btnLayerLabels" class="layer-chip active" title="切换地图双语路名标注">
+            <span class="chip-dot labels"></span>
+            <span>路名标注</span>
+          </button>
+          <button id="btnLayerTerrain" class="layer-chip" title="叠加实景地形底图（都会区 / 鲤湖湾等）">
+            <span class="chip-dot terrain"></span>
+            <span>地形底图</span>
+          </button>
+          <button id="btnLayerHidden" class="layer-chip" title="在地图上以红色虚线显示已移出的路段">
+            <span class="chip-dot hidden-road"></span>
+            <span>显示已隐藏</span>
+          </button>
+          <button id="btnToggleTheme" class="layer-chip" title="切换浅色 / 深色地图样式">
+            <span id="themeIcon">☾</span>
+            <span id="themeLabel">深色地图</span>
+          </button>
+          <button id="btnLegend" class="layer-chip" title="查看地图图例">
+            <span>图例</span>
+          </button>
+        </div>
+
+        <!-- Floating Legend Popover -->
+        <div id="legendPopover" class="legend-popover hidden">
+          <div class="legend-head">
+            <span>地图图例</span>
+            <button id="btnCloseLegend" class="mini-close" aria-label="关闭图例">×</button>
+          </div>
+          <div class="legend-grid">
+            <div class="legend-row"><span class="swatch sw-highway"></span><span>高速 / 快速路</span></div>
+            <div class="legend-row"><span class="swatch sw-bridge"></span><span>高架 / 跨线桥梁</span></div>
+            <div class="legend-row"><span class="swatch sw-arterial"></span><span>城市主干道</span></div>
+            <div class="legend-row"><span class="swatch sw-local"></span><span>街区道路 / 支路</span></div>
+            <div class="legend-row"><span class="swatch sw-tunnel"></span><span>地下 / 海底隧道</span></div>
+            <div class="legend-row"><span class="swatch sw-ped"></span><span>步行道 / 灯带步道</span></div>
+            <div class="legend-row"><span class="swatch sw-canal"></span><span>水上 / 冰船航道</span></div>
+            <div class="legend-row"><span class="swatch sw-modified"></span><span>已手动审定路名</span></div>
+            <div class="legend-row"><span class="swatch sw-hidden"></span><span>已移出 / 隐藏假路</span></div>
+            <div class="legend-row"><span class="swatch sw-transit"></span><span>轨道交通线路与车站</span></div>
+          </div>
+        </div>
+
+        <!-- Floating Bottom-Right Zoom & Fit Controls -->
+        <div class="map-zoom-controls">
+          <button id="btnZoomIn" class="map-fab" title="放大 (+)" aria-label="放大">+</button>
+          <button id="btnZoomOut" class="map-fab" title="缩小 (-)" aria-label="缩小">−</button>
+          <button id="btnFitWorld" class="map-fab" title="查看全服路网全图" aria-label="全图">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <path d="M3 7V4h3M14 4h3v3M17 13v3h-3M6 16H3v-3"/>
+            </svg>
+          </button>
+        </div>
+
+        <!-- Floating Bottom-Left Coordinate HUD + Dynamic Scale Bar -->
+        <div class="map-hud-bottom" id="mapHudBottom">
+          <div class="coord-hud" id="coordHud">
+            <span class="coord-label" id="coordLabel">中心</span>
+            <span id="coordText" class="coord-val">X 36 · Z -178</span>
+          </div>
+          <div class="scale-hud" id="scaleHud">
+            <span id="scaleLabel" class="scale-label">200 m</span>
+            <div id="scaleBarLine" class="scale-bar-line" style="width: 80px;"></div>
+          </div>
+          <div id="pinBanner" class="pin-banner hidden">
+            <span id="pinBannerText">定位点</span>
+            <button id="btnClearPin" class="pin-clear" title="清除定位标记" aria-label="清除定位标记">×</button>
+          </div>
+        </div>
+
+        <!-- Subtle Bottom-Center Shortcut Hint -->
+        <div id="shortcutStrip" class="shortcut-strip">
+          <span>单击选路</span>
+          <span class="sep">·</span>
+          <span>Shift 多选</span>
+          <span class="sep">·</span>
+          <span>/ 搜索</span>
+          <span class="sep">·</span>
+          <span>H 隐藏</span>
+          <span class="sep">·</span>
+          <span>Ctrl+Z 撤销</span>
+        </div>
+
+        <!-- Toast Notifications (anchored bottom-center above HUD, never obscures top layer bar) -->
+        <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+      </main>
+
+      <!-- Right Inspector Drawer -->
+      <aside id="inspectorDrawer" class="inspector-drawer hidden" aria-label="路段编辑面板">
+        <div class="inspector-head">
+          <div class="inspector-title-block">
+            <div class="inspector-eyebrow">
+              <span id="inspBadge" class="status-badge">实景路牌</span>
+              <span id="inspRoadId" class="road-id-chip">RD00001</span>
+            </div>
+            <h2 id="inspTitleZh" class="insp-title-zh">未命名道路</h2>
+            <div id="inspTitleEn" class="insp-title-en">Unnamed Road</div>
+          </div>
+          <button id="btnCloseInspector" class="icon-btn" title="取消选择 (Esc)" aria-label="关闭面板">×</button>
+        </div>
+
+        <div class="inspector-body">
+          <!-- Multi-selection helper banner -->
+          <div id="multiSelectBanner" class="multi-banner hidden">
+            <div class="multi-banner-main">
+              <strong id="multiCountText">已选中 0 条路段</strong>
+              <span id="multiLenText">总长 0 米</span>
+            </div>
+            <button id="btnKeepPrimaryOnly" class="link-btn">仅保留主路段</button>
+          </div>
+
+          <!-- Bulk selection convenience actions -->
+          <div class="quick-select-row">
+            <button id="btnSelectSameName" class="btn-chip" title="选中所有同名路段，一次性改名或管理">
+              <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <path d="M4 6h12M4 10h12M4 14h8"/>
+              </svg>
+              <span id="btnSelectSameNameLabel">选中同名整条路</span>
+            </button>
+            <button id="btnSelectAdjacent" class="btn-chip" title="选中首尾相连的同层连续路段（适合批量清理连续假高架）">
+              <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <circle cx="5" cy="10" r="2.2"/><circle cx="15" cy="10" r="2.2"/><path d="M7.2 10h5.6"/>
+              </svg>
+              <span>选中连通相邻段</span>
+            </button>
+          </div>
+
+          <!-- Name Edit Form -->
+          <form id="editForm" class="edit-card">
+            <div class="field-group">
+              <label for="inputNameZh">中文路名</label>
+              <input
+                id="inputNameZh"
+                type="text"
+                autocomplete="off"
+                placeholder="例如：龙门大道、树园北路（留空表示未命名）"
+              />
+            </div>
+            <div class="field-group">
+              <label for="inputNameEn">英文路名 (English Name)</label>
+              <input
+                id="inputNameEn"
+                type="text"
+                autocomplete="off"
+                placeholder="例如：Longmen Ave, Shuyuan N. Rd."
+              />
+              <div id="sinwooWarn" class="inline-warn hidden">
+                提示：“心湖”官方英文译名为 Sinwoo，请勿使用 Heart Lake。
+              </div>
+            </div>
+
+            <div class="live-preview-note">
+              <span class="pulse-dot"></span>
+              <span>输入时地图标注实时预览，按 <kbd>Enter</kbd> 保存并生效</span>
+            </div>
+
+            <button type="button" id="authInlineHint" class="auth-inline-hint hidden">
+              当前为公开只读浏览状态 · 点此输入管理员编辑口令解锁修改
+            </button>
+
+            <div class="form-actions">
+              <button type="submit" id="btnSaveEdit" class="btn btn-primary btn-full">保存修改</button>
+            </div>
+          </form>
+
+          <!-- Status / Remove / Reset Actions -->
+          <div class="danger-actions">
+            <button id="btnToggleHide" class="btn btn-danger-soft" title="将此假路从导航路网中隐藏移出 (快捷键 H)">
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <path d="M3 3l14 14M6.5 6.8A8 8 0 0 1 17 10s-1.8 3.2-4.8 4.2M9.5 14.4A8 8 0 0 1 3 10a11 11 0 0 1 2.2-2.7"/>
+              </svg>
+              <span id="btnToggleHideLabel">隐藏 / 移出此假路</span>
+            </button>
+            <button id="btnResetOriginal" class="btn btn-ghost" title="放弃手动修改，恢复原始识别路名">
+              恢复默认
+            </button>
+          </div>
+
+          <!-- Original name diff note when modified -->
+          <div id="origDiffNote" class="orig-diff-note hidden"></div>
+
+          <!-- Plain Natural Metadata Grid -->
+          <section class="meta-section">
+            <h3 class="section-label">路段信息</h3>
+            <div class="meta-grid">
+              <div class="meta-item"><span class="meta-k">路段长度</span><span id="metaLength" class="meta-v">—</span></div>
+              <div class="meta-item"><span class="meta-k">平均宽度</span><span id="metaWidth" class="meta-v">—</span></div>
+              <div class="meta-item"><span class="meta-k">海拔高度 Y</span><span id="metaElev" class="meta-v">—</span></div>
+              <div class="meta-item"><span class="meta-k">空间层次</span><span id="metaLayer" class="meta-v">—</span></div>
+              <div class="meta-item"><span class="meta-k">道路类型</span><span id="metaType" class="meta-v">—</span></div>
+              <div class="meta-item"><span class="meta-k">通行方式</span><span id="metaPass" class="meta-v">—</span></div>
+              <div class="meta-item"><span class="meta-k">所属片区</span><span id="metaCluster" class="meta-v">—</span></div>
+              <div class="meta-item"><span class="meta-k">命名来源</span><span id="metaOrigin" class="meta-v">—</span></div>
+            </div>
+            <div id="metaBasisBox" class="basis-box hidden"></div>
+          </section>
+
+          <!-- Connected Station Exits -->
+          <section id="exitsSection" class="meta-section hidden">
+            <h3 class="section-label">关联轨道交通出入口</h3>
+            <div id="exitsList" class="chip-list"></div>
+          </section>
+
+          <!-- Real Street Sign Evidence -->
+          <section id="signsSection" class="meta-section hidden">
+            <h3 class="section-label">实景路牌记录</h3>
+            <div id="signsList" class="sign-list"></div>
+          </section>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Compile Confirmation & Progress Modal -->
+    <div id="compileModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="compileModalTitle">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="compileModalTitle">应用修改到本地图谱</h3>
+          <button id="btnCloseCompileModal" class="icon-btn" aria-label="关闭">×</button>
+        </div>
+        <div class="modal-body">
+          <div id="compileConfirmView">
+            <p class="modal-desc">将把当前已保存的路名修改与假路移出记录写入本地导航图谱文件，用于本地检视与测试（不会改动线上游戏服务器）。</p>
+            <div class="publish-stats-row">
+              <div class="stat-box">
+                <span class="stat-num" id="cmpStatTotal">0</span>
+                <span class="stat-lbl">当前总修改</span>
+              </div>
+              <div class="stat-box green">
+                <span class="stat-num" id="cmpStatRenamed">0</span>
+                <span class="stat-lbl">路名审定 / 改名</span>
+              </div>
+              <div class="stat-box red">
+                <span class="stat-num" id="cmpStatHidden">0</span>
+                <span class="stat-lbl">移出假路</span>
+              </div>
+            </div>
+          </div>
+
+          <div id="compileProgressView" class="hidden">
+            <div class="progress-stage" id="compileStageText">正在准备更新任务…</div>
+            <div class="progress-track">
+              <div class="progress-fill" id="compileProgressFill" style="width: 0%;"></div>
+            </div>
+            <div class="progress-meta">
+              <span id="compilePercent">0%</span>
+              <span id="compileElapsed">已耗时 0.0 秒</span>
+            </div>
+            <div id="compileResultBox" class="result-summary hidden"></div>
+            <div id="compileErrorBox" class="error-summary hidden"></div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button id="btnCancelCompile" class="btn btn-ghost">取消</button>
+          <button id="btnStartCompile" class="btn btn-primary">开始更新本地图谱</button>
+          <button id="btnCompileDoneClose" class="btn btn-primary hidden" disabled>完成</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Live Server Publish Confirmation Modal -->
+    <div id="publishModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="publishModalTitle">
+      <div class="modal-card modal-wide">
+        <div class="modal-head">
+          <h3 id="publishModalTitle">同步路网修改至线上游戏服</h3>
+          <button id="btnClosePublishModal" class="icon-btn" aria-label="关闭">×</button>
+        </div>
+        <div class="modal-body">
+          <div id="publishConfirmView">
+            <div class="reassurance-banner">
+              <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10 2.5l6.5 2.5v4.6c0 4.2-2.7 7.1-6.5 8.2-3.8-1.1-6.5-4-6.5-8.2V5L10 2.5z"/><path d="M7.3 10.2l1.8 1.8 3.8-3.8"/>
+              </svg>
+              <div>
+                <strong>零重启热更新 · 自动备份保护</strong>
+                <p>同步前系统会自动保存一份历史备份，更新完成后游戏内导航系统立即生效，无需重启服务器，也不影响在线玩家。</p>
+              </div>
+            </div>
+
+            <div class="publish-stats-row">
+              <div class="stat-box">
+                <span class="stat-num" id="pubStatTotal">0</span>
+                <span class="stat-lbl">待同步总修改</span>
+              </div>
+              <div class="stat-box green">
+                <span class="stat-num" id="pubStatRenamed">0</span>
+                <span class="stat-lbl">路名审定 / 改名</span>
+              </div>
+              <div class="stat-box red">
+                <span class="stat-num" id="pubStatHidden">0</span>
+                <span class="stat-lbl">移出假路</span>
+              </div>
+            </div>
+
+            <div class="publish-preview-head">本次变更摘要</div>
+            <div id="publishPreviewList" class="publish-preview-list"></div>
+
+            <label class="confirm-check">
+              <input type="checkbox" id="chkConfirmPublish" />
+              <span>我已核对上述道路修改，确认生成最新路网并热更新至线上游戏服务器</span>
+            </label>
+          </div>
+
+          <div id="publishProgressView" class="hidden">
+            <div class="progress-stage" id="publishStageText">正在开始同步…</div>
+            <div class="progress-track">
+              <div class="progress-fill" id="publishProgressFill" style="width: 0%;"></div>
+            </div>
+            <div class="progress-meta">
+              <span id="publishPercent">0%</span>
+              <span id="publishElapsed">已耗时 0.0 秒</span>
+            </div>
+            <div id="publishResultBox" class="result-summary hidden"></div>
+            <div id="publishErrorBox" class="error-summary hidden"></div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button id="btnCancelPublish" class="btn btn-ghost">取消</button>
+          <button id="btnConfirmPublish" class="btn btn-primary" disabled>确认并热更新</button>
+        </div>
+      </div>
+    </div>
+    <!-- Admin Passcode Unlock Modal -->
+    <div id="authModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="authModalTitle">输入管理员编辑口令</h3>
+          <button id="btnCloseAuthModal" class="icon-btn" aria-label="关闭">×</button>
+        </div>
+        <form id="authForm">
+          <div class="modal-body">
+            <p class="modal-desc">当前为公开浏览状态，可自由检索与查看全服路网。输入管理员编辑口令后，即可修改路名、移出假路并热更新至线上游戏服务器。</p>
+            <div class="field-group">
+              <label for="inputPasscode">管理员编辑口令</label>
+              <input
+                id="inputPasscode"
+                type="password"
+                autocomplete="current-password"
+                placeholder="请输入管理员编辑口令"
+              />
+            </div>
+            <div id="authErrorBox" class="error-summary hidden"></div>
+          </div>
+          <div class="modal-foot">
+            <button type="button" id="btnCancelAuth" class="btn btn-ghost">继续浏览</button>
+            <button type="submit" id="btnSubmitAuth" class="btn btn-primary">验证并解锁</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <script src="./static/pinyin.js?v=20261230-web1"></script>
+  <script src="./static/map_engine.js?v=20261230-web1"></script>
+  <script src="./static/app.js?v=20261230-web1"></script>
+</body>
+</html>

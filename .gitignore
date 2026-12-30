@@ -1,0 +1,52 @@
+# Gradle / Fabric Loom / Java
+.gradle/
+build/
+run/
+out/
+classes/
+logs/
+*.class
+
+# Python / Road Atlas Editor runtime & backups
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+override_backups/
+*.tmp
+*.bak
+
+# Large world scans, tiles, profiles, and binary archives
+# Note: keep gradle-wrapper.jar and src/main/resources/assets/frankrail_nav/data/nav_graph.bin.gz
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+*.npz
+*.mca
+*.jfr
+*.log
+*.zip
+*.tar.gz
+*.tgz
+
+# Secrets & local ops
+.env
+.env.*
+server-ops/
+*secret*
+*credential*
+*.key
+*.pem
+
+# IDE & OS
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.classpath
+.project
+.settings/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,24 @@
+{
+	"schemaVersion": 1,
+	"id": "frankrail_nav",
+	"version": "${version}",
+	"name": "FrankRail 出行导航",
+	"description": "全城多方式出行导航，支持驾车、步行、轨交与公交联运，提供顶部转向指引、3D 路面导引及大地图联动。",
+	"authors": ["FrankRail"],
+	"license": "MIT",
+	"environment": "*",
+	"entrypoints": {
+		"main": ["ai.frankrail.nav.server.FrankRailNavMod"],
+		"client": ["ai.frankrail.nav.client.FrankRailNavClientMod"]
+	},
+	"depends": {
+		"fabricloader": ">=0.15.0",
+		"minecraft": "~1.20.1",
+		"java": ">=17",
+		"fabric-api": "*"
+	},
+	"suggests": {
+		"mtr": ">=4.0.5",
+		"voxelmap": "*"
+	}
+}

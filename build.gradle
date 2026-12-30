@@ -1,0 +1,72 @@
+plugins {
+	id "fabric-loom" version "1.10-SNAPSHOT"
+}
+
+version = "0.1.0"
+group = "ai.frankrail"
+base { archivesName = "frankrail-nav" }
+
+final String fabricApiVersion = "0.92.0+1.20.1"
+final File mtrJar = file(project.findProperty("mtrJar") ?: "../dist/MTR-fabric-4.0.5+1.20.1-frankrail-20261229.jar")
+
+loom {
+	splitEnvironmentSourceSets()
+	mods {
+		"frankrail_nav" {
+			sourceSet sourceSets.main
+			sourceSet sourceSets.client
+		}
+	}
+}
+
+sourceSets {
+	main {
+		java {
+			srcDirs += file("core/src/main/java")
+		}
+	}
+	test {
+		java {
+			srcDirs += file("core/src/test/java")
+		}
+	}
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:1.20.1"
+	mappings "net.fabricmc:yarn:1.20.1+build.10:v2"
+	modImplementation "net.fabricmc:fabric-loader:0.19.5"
+	modImplementation "net.fabricmc.fabric-api:fabric-api:${fabricApiVersion}"
+	if (mtrJar.exists()) {
+		modCompileOnly files(mtrJar)
+	}
+	compileOnly "com.google.code.findbugs:jsr305:3.0.2"
+
+	testImplementation "org.junit.jupiter:junit-jupiter:5.10.2"
+	testRuntimeOnly "org.junit.platform:junit-platform-launcher:1.10.2"
+}
+
+java {
+	sourceCompatibility = JavaVersion.VERSION_17
+	targetCompatibility = JavaVersion.VERSION_17
+}
+
+tasks.withType(JavaCompile).configureEach {
+	options.release = 17
+	options.encoding = "UTF-8"
+}
+
+processResources {
+	inputs.property "version", project.version
+	filesMatching("fabric.mod.json") {
+		expand "version": project.version
+	}
+}
+
+test {
+	useJUnitPlatform()
+	testLogging {
+		events "passed", "skipped", "failed"
+		exceptionFormat "full"
+	}
+}
