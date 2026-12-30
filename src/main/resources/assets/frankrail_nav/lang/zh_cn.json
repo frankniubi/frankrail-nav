@@ -147,6 +147,7 @@
   "screen.frankrail_nav.transfers_count": "换乘 %d 次",
   "screen.frankrail_nav.route_dist": "总距 %s",
   "screen.frankrail_nav.stops_badge": "%d 站",
+  "screen.frankrail_nav.route_verified": "已核验",
 
   "screen.frankrail_nav.cat.exit": "站口",
   "screen.frankrail_nav.cat.road": "道路",

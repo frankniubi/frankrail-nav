@@ -225,6 +225,26 @@ public enum ExitRole {
             return byStationAndCode.size() + byExitId.size();
         }
 
+        /** Returns an immutable copy applying runtime-verified {@code stationId:exitCode -> ExitRole} overrides. */
+        public ExitSemantics withOverrides(Map<String, ExitRole> overrides) {
+            if (overrides == null || overrides.isEmpty()) {
+                return this;
+            }
+            Map<String, ExitRole> merged = new HashMap<>(byStationAndCode.size() + overrides.size() + 8);
+            merged.putAll(byStationAndCode);
+            boolean changed = false;
+            for (Map.Entry<String, ExitRole> e : overrides.entrySet()) {
+                if (e.getKey() == null || e.getValue() == null) continue;
+                String normKey = normalizeStationCodeKey(e.getKey());
+                if (normKey.isEmpty()) continue;
+                ExitRole prev = merged.put(normKey, e.getValue());
+                if (prev != e.getValue()) {
+                    changed = true;
+                }
+            }
+            return changed ? new ExitSemantics(merged, byExitId) : this;
+        }
+
         public ExitRole roleOf(StationExit exit) {
             if (exit == null) {
                 return STREET_EXIT;

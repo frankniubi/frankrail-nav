@@ -3,8 +3,10 @@ package ai.frankrail.nav.client;
 import ai.frankrail.nav.client.hud.PlatformSignHud;
 import ai.frankrail.nav.client.hud.StripMapHud;
 import ai.frankrail.nav.client.hud.StripMapPrefs;
+import ai.frankrail.nav.core.ExitRole;
 import ai.frankrail.nav.core.HudStyle;
 import ai.frankrail.nav.core.LockedTransitLeg;
+import ai.frankrail.nav.core.MlWeightsOverlay;
 import ai.frankrail.nav.core.NavGraph;
 import ai.frankrail.nav.core.NavGuidanceSnapshot;
 import ai.frankrail.nav.core.NavLeg;
@@ -22,6 +24,7 @@ import ai.frankrail.nav.core.RoadLabelBuilder;
 import ai.frankrail.nav.core.SearchCandidate;
 import ai.frankrail.nav.core.StationExit;
 import ai.frankrail.nav.core.TransitGeometryResolver;
+import ai.frankrail.nav.core.TransitNetworkIndex;
 import ai.frankrail.nav.core.TravelProfile;
 import ai.frankrail.nav.core.TurnAction;
 import ai.frankrail.nav.core.TurnInstruction;
@@ -30,6 +33,7 @@ import ai.frankrail.nav.net.NavClientProtocolHelper;
 import ai.frankrail.nav.net.NavNetworking;
 import ai.frankrail.nav.net.NavPushReconciler;
 import ai.frankrail.nav.net.NavStateCodec;
+import ai.frankrail.nav.net.RouteJudgeClient;
 import ai.frankrail.nav.server.Packet3dGuideSender;
 import com.google.gson.JsonObject;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
@@ -54,9 +58,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 /**
  * Central client-side navigation state holder.
@@ -80,6 +87,7 @@ public final class ClientNavState implements StripMapPrefs {
     private static final long REPLAN_FAIL_TOAST_COOLDOWN_MS = 15000L;
     private static final double MIN_VEHICLE_HEADING_SPEED_MPS = 0.5;
     private static final int MAX_VIA_POINTS = 5;
+    private static final int ML_WEIGHTS_SYNC_INTERVAL_TICKS = 12_000; // 10 minutes at 20 TPS
 
     private static final ClientNavState INSTANCE = new ClientNavState();
 
@@ -133,8 +141,17 @@ public final class ClientNavState implements StripMapPrefs {
     private final ClientUnifiedSyncManager syncManager;
     private final ExecutorService localPlanExecutor;
     private final Path clientConfigPath;
+    private final NavTelemetryCollector telemetryCollector = new NavTelemetryCollector();
+    private final AtomicLong planGenerationId = new AtomicLong();
+    private final Map<String, ExitRole> runtimeFlaggedExitRoles = new ConcurrentHashMap<>();
 
     private volatile NavGraph graph;
+    private volatile RouteJudgeClient judgeClient = new RouteJudgeClient(ClientCacheConfig.DEFAULT_NAV_JUDGE_URL);
+    private volatile String mlWeightsEtag = "";
+    private volatile MlWeightsOverlay latestMlWeights = MlWeightsOverlay.EMPTY;
+    private volatile boolean mlSyncInFlight = false;
+    private int ticksSinceMlSync = 0;
+    private long activeTripStartedMs = 0L;
     private volatile NavTextFormatter.BilingualLookup bilingualLookup = NavTextFormatter.BilingualLookup.EMPTY;
     private volatile List<Object[]> cachedShareExits = List.of();
     private volatile List<Object[]> cachedShareRoads = List.of();
@@ -242,6 +259,7 @@ public final class ClientNavState implements StripMapPrefs {
     public void initialize() {
         boolean clientJsonHasPrefs = ClientCacheConfig.hasStoredPreferences(clientConfigPath);
         this.cacheConfig = ClientCacheConfig.load(clientConfigPath);
+        this.judgeClient = new RouteJudgeClient(this.cacheConfig.navJudgeUrl());
         this.syncManager.setCacheConfig(this.cacheConfig);
         favoritesStore.setMaxRecentEntries(this.cacheConfig.maxHistoryEntries());
         favoritesStore.load();
@@ -657,6 +675,173 @@ public final class ClientNavState implements StripMapPrefs {
         return graph;
     }
 
+    public RouteJudgeClient judgeClient() {
+        return judgeClient;
+    }
+
+    public NavTelemetryCollector telemetryCollector() {
+        return telemetryCollector;
+    }
+
+    public long nextPlanGenerationId() {
+        return planGenerationId.incrementAndGet();
+    }
+
+    public long currentPlanGenerationId() {
+        return planGenerationId.get();
+    }
+
+    /**
+     * Triggers an async conditional-ETag {@code GET /api/ml-weights} sync.
+     * Applies any updated {@link MlWeightsOverlay} onto {@link #graph} on the client thread.
+     */
+    public void syncMlWeightsAsync() {
+        RouteJudgeClient client = this.judgeClient;
+        if (client == null || !client.isEnabled() || mlSyncInFlight) {
+            return;
+        }
+        mlSyncInFlight = true;
+        final String curEtag = this.mlWeightsEtag;
+        client.fetchMlWeightsAsync(curEtag).whenComplete((res, err) -> {
+            mlSyncInFlight = false;
+            if (err != null || res == null) {
+                return;
+            }
+            if (res.updated() && res.overlay() != null) {
+                Runnable applyTask = () -> {
+                    this.mlWeightsEtag = res.etag() == null ? "" : res.etag();
+                    this.latestMlWeights = res.overlay();
+                    applyRuntimeGraphOverlaysOnClientThread();
+                };
+                MinecraftClient mc = MinecraftClient.getInstance();
+                if (mc != null) {
+                    mc.execute(applyTask);
+                } else {
+                    applyTask.run();
+                }
+            } else if (res.notModified() && res.etag() != null && !res.etag().isBlank()) {
+                this.mlWeightsEtag = res.etag();
+            }
+        });
+    }
+
+    /**
+     * Fires non-blocking {@code POST /api/judge} validation for locally planned routes.
+     * Invokes {@code onVerdictOnClientThread} only if {@code generationId} is still current and verdict applied.
+     */
+    public void evaluateRoutesAsync(
+            long generationId,
+            NavPreferences prefs,
+            double sx, double sy, double sz, boolean startUnknownY,
+            double gx, double gy, double gz, String destLabel,
+            List<NavRoute> plannedRoutes,
+            Consumer<RouteJudgeClient.JudgeVerdict> onVerdictOnClientThread
+    ) {
+        RouteJudgeClient client = this.judgeClient;
+        if (client == null || !client.isEnabled() || plannedRoutes == null || plannedRoutes.isEmpty()) {
+            return;
+        }
+        NavGraph g = this.graph;
+        boolean insideStation = false;
+        String originLabel = "";
+        if (g != null) {
+            try {
+                List<TransitNetworkIndex.StationArea> containing =
+                        g.transitIndex().findContainingStations(g, sx, sy, sz, startUnknownY);
+                if (!containing.isEmpty()) {
+                    insideStation = true;
+                    originLabel = containing.get(0).nameZh();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        if (originLabel.isEmpty()) {
+            synchronized (this) {
+                if (!customStartLabel.isEmpty()) {
+                    originLabel = customStartLabel;
+                }
+            }
+        }
+        final boolean insideFinal = insideStation;
+        final String originFinal = originLabel;
+        client.judgeRoutesAsync(prefs, sx, sy, sz, insideFinal, originFinal, gx, gy, gz, destLabel, plannedRoutes)
+                .whenComplete((verdict, err) -> {
+                    if (err != null || verdict == null || !verdict.applied()) {
+                        return;
+                    }
+                    Runnable handle = () -> {
+                        if (!verdict.flaggedExitDetails().isEmpty()) {
+                            applyFlaggedNonExitsOnClientThread(verdict.flaggedExitDetails());
+                        }
+                        if (onVerdictOnClientThread != null
+                                && planGenerationId.get() == generationId
+                                && !verdict.approvedIndices().isEmpty()) {
+                            onVerdictOnClientThread.accept(verdict);
+                        }
+                    };
+                    MinecraftClient mc = MinecraftClient.getInstance();
+                    if (mc != null) {
+                        mc.execute(handle);
+                    } else {
+                        handle.run();
+                    }
+                });
+    }
+
+    private void applyFlaggedNonExitsOnClientThread(List<RouteJudgeClient.FlaggedNonExit> flagged) {
+        if (flagged == null || flagged.isEmpty()) {
+            return;
+        }
+        boolean anyNew = false;
+        for (RouteJudgeClient.FlaggedNonExit f : flagged) {
+            if (f == null || f.stationId() == 0L || f.exitCode().isEmpty()) continue;
+            ExitRole role = ExitRole.parse(f.category());
+            if (role == ExitRole.STREET_EXIT) continue;
+            ExitRole prev = runtimeFlaggedExitRoles.put(f.exitKey(), role);
+            if (prev != role) {
+                anyNew = true;
+            }
+        }
+        if (anyNew) {
+            applyRuntimeGraphOverlaysOnClientThread();
+        }
+    }
+
+    private void applyRuntimeGraphOverlaysOnClientThread() {
+        NavGraph base = this.graph;
+        if (base == null) {
+            return;
+        }
+        NavGraph updated = base;
+        MlWeightsOverlay ml = this.latestMlWeights;
+        if (ml != null && !ml.isEmpty()) {
+            updated = updated.withMlWeights(ml);
+        }
+        if (!runtimeFlaggedExitRoles.isEmpty()) {
+            ExitRole.ExitSemantics nextSem = updated.exitSemantics().withOverrides(runtimeFlaggedExitRoles);
+            if (nextSem != updated.exitSemantics()) {
+                updated = updated.withExitSemantics(nextSem);
+            }
+        }
+        if (updated != base) {
+            this.graph = updated;
+            synchronized (this) {
+                if (this.localSession != null) {
+                    this.localSession.setGraph(updated);
+                }
+            }
+        }
+    }
+
+    private String currentGraphHash() {
+        String h = syncManager.getLoadedGraphHash();
+        if (h != null && !h.isBlank()) {
+            return h;
+        }
+        NavGraph g = this.graph;
+        return g != null ? g.versionHash() : "";
+    }
+
     public NavTextFormatter.BilingualLookup bilingualLookup() {
         return bilingualLookup;
     }
@@ -867,14 +1052,22 @@ public final class ClientNavState implements StripMapPrefs {
 
     private void onGraphLoaded(NavGraph loaded) {
         if (loaded == null) return;
-        this.graph = loaded;
-        this.bilingualLookup = NavTextFormatter.BilingualLookup.fromGraph(loaded);
+        NavGraph enriched = loaded;
+        MlWeightsOverlay ml = this.latestMlWeights;
+        if (ml != null && !ml.isEmpty()) {
+            enriched = enriched.withMlWeights(ml);
+        }
+        if (!runtimeFlaggedExitRoles.isEmpty()) {
+            enriched = enriched.withExitSemantics(enriched.exitSemantics().withOverrides(runtimeFlaggedExitRoles));
+        }
+        this.graph = enriched;
+        this.bilingualLookup = NavTextFormatter.BilingualLookup.fromGraph(enriched);
         synchronized (this) {
             if (this.localSession != null) {
-                this.localSession.setGraph(loaded);
+                this.localSession.setGraph(enriched);
             }
         }
-        List<StationExit> exits = loaded.exits();
+        List<StationExit> exits = enriched.exits();
         if (exits == null || exits.isEmpty()) {
             this.cachedShareExits = List.of();
         } else {
@@ -889,7 +1082,10 @@ public final class ClientNavState implements StripMapPrefs {
             }
             this.cachedShareExits = Collections.unmodifiableList(packed);
         }
-        this.cachedShareRoads = RoadLabelBuilder.buildShareAnchors(loaded);
+        this.cachedShareRoads = RoadLabelBuilder.buildShareAnchors(enriched);
+        if (mlWeightsEtag.isEmpty()) {
+            syncMlWeightsAsync();
+        }
     }
 
     // ---- Tick & Local Interpolation ----
@@ -904,6 +1100,10 @@ public final class ClientNavState implements StripMapPrefs {
         MtrClientTelemetryBridge.tick(mc, this.graph);
         if (!helloSentThisConnection && ClientPlayNetworking.canSend(NavNetworking.C2S_NAV_COMMAND)) {
             sendClientHello();
+        }
+        if (++ticksSinceMlSync >= ML_WEIGHTS_SYNC_INTERVAL_TICKS) {
+            ticksSinceMlSync = 0;
+            syncMlWeightsAsync();
         }
         localizeVirtual3dGuides(mc);
         ClientPlayerEntity player = mc.player;
@@ -954,115 +1154,163 @@ public final class ClientNavState implements StripMapPrefs {
         long replanSeq = 0L;
         String arrivedName = "";
         long now = System.currentTimeMillis();
+        long liveRideRouteId = ridingMtrClient ? liveRide.routeId() : 0L;
+        long liveRideStationId = 0L;
+        if (ridingMtrClient && liveRide.focusStop() != null) {
+            liveRideStationId = liveRide.focusStop().stationId();
+        }
+
+        boolean navActiveForTelemetry;
+        boolean navPausedForTelemetry;
+        boolean atRoadEndForTelemetry;
+        NavStage stageForTelemetry;
+        NavRoute routeForTelemetry;
+        int legIdxForTelemetry;
+        boolean offRouteRerouteTelemetry = false;
 
         synchronized (this) {
             if (!active || previewOnly || paused || localSession == null) {
-                return;
-            }
-            Long effRidingRouteId = serverRidingRouteId;
-            Long effNextPlatformId = serverNextPlatformId;
-            if (ridingMtrClient) {
-                if (liveRide.routeId() != 0L) {
-                    effRidingRouteId = liveRide.routeId();
-                }
-                MtrStripMapModel.StripStop focusStop = liveRide.focusStop();
-                if (focusStop != null && focusStop.platformId() != 0L) {
-                    effNextPlatformId = focusStop.platformId();
-                }
-            }
-            NavGuidanceSnapshot snap = localSession.update(
-                    px, py, pz,
-                    effectiveYaw,
-                    Math.max(0.0, smoothedSpeedMps),
-                    inVehicle,
-                    effRidingRouteId,
-                    effNextPlatformId,
-                    serverNextDepartureSec,
-                    now
-            );
-            this.localSnapshot = snap;
-
-            // P1.2: Notify on missed-train roll-forward or no-remaining-service at locked station
-            if (localSession.missedTrainCount() > lastNotifiedMissedCount) {
-                lastNotifiedMissedCount = localSession.missedTrainCount();
-                showMissedTrainNotice = true;
-            }
-            if (localSession.isLockedRouteNoRemainingService() && !lastNotifiedNoService) {
-                lastNotifiedNoService = true;
-                showNoServiceNotice = true;
-            } else if (!localSession.isLockedRouteNoRemainingService()) {
-                lastNotifiedNoService = false;
-            }
-
-            // P1.2: Clear riding state cleanly when leaving transit legs (alighted to WALKING_FROM_EXIT)
-            if (snap.stage() == NavStage.WALKING_FROM_EXIT || snap.stage() == NavStage.DRIVING_DIRECT
-                    || snap.stage() == NavStage.WALKING_DIRECT) {
-                this.serverRidingRouteId = null;
-                this.serverNextPlatformId = null;
-                this.serverNextDepartureSec = null;
-                this.serverRemainingStops = -1;
-            }
-
-            // P1.2: Client-owned off-route rerouting (locked boarding station NEVER switches!)
-            if (localTripAuthoritative && snap.shouldReroute() && (now - lastLocalRerouteMs) >= 5000L) {
-                lastLocalRerouteMs = now;
-                LockedTransitLeg locked = localSession.lockedTransitLeg();
-                if (locked != null) {
-                    if (localSession.currentLegIndex() < locked.legIndex() && snap.stage() != NavStage.ON_BOARD) {
-                        boolean preferDrive = preferences.profile() == TravelProfile.DRIVE_PLUS_TRANSIT;
-                        if (localSession.replanAccessLegToLockedStation(this.graph, px, py, pz, preferDrive)) {
-                            this.candidates = localSession.candidates();
-                            rebuildShareGeometry();
-                            reroutedLockedStationName = locked.entryExit() != null
-                                    ? locked.entryExit().displayLabelZh() : locked.boardStationName();
-                        }
+                navActiveForTelemetry = active && !previewOnly;
+                navPausedForTelemetry = paused;
+                atRoadEndForTelemetry = localSession != null && localSession.isAtRoadEnd();
+                stageForTelemetry = currentStage();
+                routeForTelemetry = activeRouteSnapshot();
+                legIdxForTelemetry = currentLegIndex();
+            } else {
+                Long effRidingRouteId = serverRidingRouteId;
+                Long effNextPlatformId = serverNextPlatformId;
+                if (ridingMtrClient) {
+                    if (liveRide.routeId() != 0L) {
+                        effRidingRouteId = liveRide.routeId();
                     }
-                } else if (destXyz != null && destXyz.length >= 3) {
-                    triggerLocalFullReplan = true;
-                    replanDestSnap = destXyz.clone();
-                    replanDestUnknownY = this.destUnknownY;
-                    replanDestLabel = this.destNameZh;
-                    replanPrefsSnap = effectivePreferencesForPlayer(mc, this.preferences);
-                    replanSeq = startRequestSeq.incrementAndGet();
+                    MtrStripMapModel.StripStop focusStop = liveRide.focusStop();
+                    if (focusStop != null && focusStop.platformId() != 0L) {
+                        effNextPlatformId = focusStop.platformId();
+                    }
                 }
-            }
+                NavGuidanceSnapshot snap = localSession.update(
+                        px, py, pz,
+                        effectiveYaw,
+                        Math.max(0.0, smoothedSpeedMps),
+                        inVehicle,
+                        effRidingRouteId,
+                        effNextPlatformId,
+                        serverNextDepartureSec,
+                        now
+                );
+                this.localSnapshot = snap;
 
-            // P1-9: Show off-route feedback after 0.7s
-            if (localSession.isOffRoutePending(now) && (now - lastOffRouteToastMs) >= OFF_ROUTE_TOAST_COOLDOWN_MS) {
-                lastOffRouteToastMs = now;
-                showOffRouteNotice = true;
-            }
-
-            if (snap.playTurnCue()) {
-                String sig = snap.action() + ":" + snap.primaryTextZh();
-                if (!sig.equals(lastTurnCueSignature) && now - lastTurnCueSoundMs > TURN_CUE_COOLDOWN_MS) {
-                    lastTurnCueSignature = sig;
-                    lastTurnCueSoundMs = now;
-                    triggerTurnSound = true;
+                // P1.2: Notify on missed-train roll-forward or no-remaining-service at locked station
+                if (localSession.missedTrainCount() > lastNotifiedMissedCount) {
+                    lastNotifiedMissedCount = localSession.missedTrainCount();
+                    showMissedTrainNotice = true;
                 }
+                if (localSession.isLockedRouteNoRemainingService() && !lastNotifiedNoService) {
+                    lastNotifiedNoService = true;
+                    showNoServiceNotice = true;
+                } else if (!localSession.isLockedRouteNoRemainingService()) {
+                    lastNotifiedNoService = false;
+                }
+
+                // P1.2: Clear riding state cleanly when leaving transit legs (alighted to WALKING_FROM_EXIT)
+                if (snap.stage() == NavStage.WALKING_FROM_EXIT || snap.stage() == NavStage.DRIVING_DIRECT
+                        || snap.stage() == NavStage.WALKING_DIRECT) {
+                    this.serverRidingRouteId = null;
+                    this.serverNextPlatformId = null;
+                    this.serverNextDepartureSec = null;
+                    this.serverRemainingStops = -1;
+                }
+
+                // P1.2: Client-owned off-route rerouting (locked boarding station NEVER switches!)
+                if (localTripAuthoritative && snap.shouldReroute() && (now - lastLocalRerouteMs) >= 5000L) {
+                    lastLocalRerouteMs = now;
+                    offRouteRerouteTelemetry = true;
+                    LockedTransitLeg locked = localSession.lockedTransitLeg();
+                    if (locked != null) {
+                        if (localSession.currentLegIndex() < locked.legIndex() && snap.stage() != NavStage.ON_BOARD) {
+                            boolean preferDrive = preferences.profile() == TravelProfile.DRIVE_PLUS_TRANSIT;
+                            if (localSession.replanAccessLegToLockedStation(this.graph, px, py, pz, preferDrive)) {
+                                this.candidates = localSession.candidates();
+                                rebuildShareGeometry();
+                                reroutedLockedStationName = locked.entryExit() != null
+                                        ? locked.entryExit().displayLabelZh() : locked.boardStationName();
+                            }
+                        }
+                    } else if (destXyz != null && destXyz.length >= 3) {
+                        triggerLocalFullReplan = true;
+                        replanDestSnap = destXyz.clone();
+                        replanDestUnknownY = this.destUnknownY;
+                        replanDestLabel = this.destNameZh;
+                        replanPrefsSnap = effectivePreferencesForPlayer(mc, this.preferences);
+                        replanSeq = startRequestSeq.incrementAndGet();
+                    }
+                }
+
+                // P1-9: Show off-route feedback after 0.7s
+                if (localSession.isOffRoutePending(now) && (now - lastOffRouteToastMs) >= OFF_ROUTE_TOAST_COOLDOWN_MS) {
+                    lastOffRouteToastMs = now;
+                    showOffRouteNotice = true;
+                }
+
+                if (snap.playTurnCue()) {
+                    String sig = snap.action() + ":" + snap.primaryTextZh();
+                    if (!sig.equals(lastTurnCueSignature) && now - lastTurnCueSoundMs > TURN_CUE_COOLDOWN_MS) {
+                        lastTurnCueSignature = sig;
+                        lastTurnCueSoundMs = now;
+                        triggerTurnSound = true;
+                    }
+                }
+                if (snap.arrivedNow()) {
+                    triggerArrival = true;
+                    sendServerStop = true;
+                    arrivedName = snap.destNameZh().isEmpty() ? this.destNameZh : snap.destNameZh();
+                    this.active = false;
+                    this.paused = false;
+                    this.localTripAuthoritative = false;
+                    this.localSession = null;
+                    this.candidates = List.of();
+                    this.customStartXyz = null;
+                    this.customStartUnknownY = false;
+                    this.customStartLabel = "";
+                    this.destUnknownY = false;
+                    this.serverRidingRouteId = null;
+                    this.serverNextPlatformId = null;
+                    this.serverNextDepartureSec = null;
+                    this.serverRemainingStops = -1;
+                    this.lastNotifiedMissedCount = 0;
+                    this.lastNotifiedNoService = false;
+                    this.hotkeyGuard.arm(now, false, false, 0);
+                    rebuildShareGeometry();
+                }
+
+                navActiveForTelemetry = this.active && !this.previewOnly;
+                navPausedForTelemetry = this.paused;
+                atRoadEndForTelemetry = this.localSession != null && this.localSession.isAtRoadEnd();
+                stageForTelemetry = snap.stage();
+                routeForTelemetry = activeRouteSnapshot();
+                legIdxForTelemetry = currentLegIndex();
             }
-            if (snap.arrivedNow()) {
-                triggerArrival = true;
-                sendServerStop = true;
-                arrivedName = snap.destNameZh().isEmpty() ? this.destNameZh : snap.destNameZh();
-                this.active = false;
-                this.paused = false;
-                this.localTripAuthoritative = false;
-                this.localSession = null;
-                this.candidates = List.of();
-                this.customStartXyz = null;
-                this.customStartUnknownY = false;
-                this.customStartLabel = "";
-                this.destUnknownY = false;
-                this.serverRidingRouteId = null;
-                this.serverNextPlatformId = null;
-                this.serverNextDepartureSec = null;
-                this.serverRemainingStops = -1;
-                this.lastNotifiedMissedCount = 0;
-                this.lastNotifiedNoService = false;
-                this.hotkeyGuard.arm(now, false, false, 0);
-                rebuildShareGeometry();
-            }
+        }
+
+        // Layer 3 silent continuous ML telemetry (runs during both active nav and free roam!)
+        if (offRouteRerouteTelemetry) {
+            telemetryCollector.onOffRouteReroute(this.graph, px, py, pz, player.hasVehicle(), now);
+        }
+        if (triggerArrival) {
+            telemetryCollector.onTripArrived(now);
+            telemetryCollector.flushNow(this.judgeClient, currentGraphHash(), now);
+        } else {
+            telemetryCollector.tick(
+                    this.graph, px, py, pz, Math.max(0.0, smoothedSpeedMps),
+                    player.hasVehicle(), ridingMtrClient, liveRideRouteId, liveRideStationId,
+                    navActiveForTelemetry, navPausedForTelemetry, atRoadEndForTelemetry,
+                    stageForTelemetry, routeForTelemetry, legIdxForTelemetry, now
+            );
+            telemetryCollector.flushIfDue(this.judgeClient, currentGraphHash(), now);
+        }
+
+        if (!navActiveForTelemetry && !triggerArrival) {
+            return;
         }
 
         if (sendServerStop && ClientPlayNetworking.canSend(NavNetworking.C2S_NAV_COMMAND)) {
@@ -1115,12 +1363,14 @@ public final class ClientNavState implements StripMapPrefs {
     }
 
     public void onDisconnect() {
+        telemetryCollector.onDisconnect(this.judgeClient, currentGraphHash(), System.currentTimeMillis());
         syncManager.onDisconnect();
         MtrClientTelemetryBridge.reset();
         PlatformBeaconRenderer.reset();
         StripMapHud.release();
         PlatformSignHud.releaseUnused(false, false, false);
         synchronized (this) {
+            this.ticksSinceMlSync = 0;
             this.active = false;
             this.paused = false;
             this.previewOnly = false;
@@ -1173,6 +1423,8 @@ public final class ClientNavState implements StripMapPrefs {
         ClientPlayNetworking.send(NavNetworking.C2S_NAV_COMMAND, NavNetworking.encodeCommand(cmd));
         this.helloSentThisConnection = true;
         this.prefsSyncedToServer = true;
+        this.ticksSinceMlSync = 0;
+        syncMlWeightsAsync();
     }
 
     public void onSyncHelloReceived(NavNetworking.SyncHello hello) {
@@ -1404,7 +1656,8 @@ public final class ClientNavState implements StripMapPrefs {
                     }
                     if (res != null && res.ok() && !res.routes().isEmpty()) {
                         int idx = Math.max(0, Math.min(chosenIndex, res.routes().size() - 1));
-                        applyLocalSession(res.routes(), idx, destLabel, new double[]{dx, dy, dz}, false);
+                        List<NavRoute> plannedSnap = List.copyOf(res.routes());
+                        applyLocalSession(plannedSnap, idx, destLabel, new double[]{dx, dy, dz}, false);
                         if (isReroute) {
                             showToast(Text.translatable("hud.frankrail_nav.rerouting").getString(), 0xFF38BDF8);
                             playUiCue(mc, 1.05f, 0.35f);
@@ -1412,6 +1665,13 @@ public final class ClientNavState implements StripMapPrefs {
                             playUiCue(mc, 1.25f, 0.45f);
                             showToast(Text.translatable("message.frankrail_nav.nav_started", destLabel).getString(), 0xFF10B981);
                         }
+
+                        // Fire non-blocking Layer 2 AI Route Judge in background for current generation
+                        long genId = nextPlanGenerationId();
+                        evaluateRoutesAsync(
+                                genId, prefsCopy, sx, sy, sz, startUnknownY, dx, dy, dz, destLabel, plannedSnap,
+                                verdict -> applyJudgeVerdictToActiveTrip(reqSeq, plannedSnap, verdict, destLabel, new double[]{dx, dy, dz})
+                        );
                     } else if (!isReroute) {
                         String raw = res != null ? res.failureReasonZh() : "";
                         String msg = NavTextFormatter.localizeFailureReason(raw, NavDrawUtil.isChineseLocale());
@@ -1525,9 +1785,15 @@ public final class ClientNavState implements StripMapPrefs {
     public void stopNavigation() {
         MinecraftClient mc = MinecraftClient.getInstance();
         boolean wasActive;
+        NavStage stageSnap;
+        NavRoute routeSnap;
+        int legIdxSnap;
         long now = System.currentTimeMillis();
         synchronized (this) {
-            wasActive = active;
+            wasActive = active && !previewOnly;
+            stageSnap = currentStage();
+            routeSnap = activeRouteSnapshot();
+            legIdxSnap = currentLegIndex();
             active = false;
             paused = false;
             previewOnly = false;
@@ -1554,6 +1820,10 @@ public final class ClientNavState implements StripMapPrefs {
             hotkeyGuard.arm(now, false, false, 0);
             roadLabelHysteresis.reset();
             rebuildShareGeometry();
+        }
+        if (wasActive) {
+            telemetryCollector.onTripAbandoned(now, stageSnap, routeSnap, legIdxSnap);
+            telemetryCollector.flushNow(this.judgeClient, currentGraphHash(), now);
         }
         if (ClientPlayNetworking.canSend(NavNetworking.C2S_NAV_COMMAND)) {
             JsonObject cmd = new JsonObject();
@@ -2321,6 +2591,7 @@ public final class ClientNavState implements StripMapPrefs {
 
     private synchronized void applyLocalSession(List<NavRoute> routes, int idx, String destLabel,
                                                 double[] destPos, boolean isPreview) {
+        long now = System.currentTimeMillis();
         this.candidates = NavTurnSimplifier.simplifyRoutes(routes, this.graph);
         this.activeRouteIndex = Math.max(0, Math.min(idx, this.candidates.size() - 1));
         this.destNameZh = destLabel;
@@ -2328,6 +2599,7 @@ public final class ClientNavState implements StripMapPrefs {
         this.active = true;
         this.paused = false;
         this.previewOnly = isPreview;
+        this.activeTripStartedMs = now;
         // P0-5: Clear stale transit riding state when starting a new session
         this.serverRidingRouteId = null;
         this.serverNextPlatformId = null;
@@ -2336,9 +2608,54 @@ public final class ClientNavState implements StripMapPrefs {
         this.localSession = createLocalSession(this.candidates, this.activeRouteIndex, this.preferences, destLabel, this.hudStyle, this.graph);
         this.localSession.setPaused(false);
         this.serverPassedPointIndex = 0;
-        this.keyHintVisibleUntilMs = System.currentTimeMillis() + KEY_HINT_DURATION_MS;
+        this.keyHintVisibleUntilMs = now + KEY_HINT_DURATION_MS;
         this.roadLabelHysteresis.reset();
+        if (!isPreview && !this.candidates.isEmpty()) {
+            telemetryCollector.onTripStarted(
+                    this.candidates.get(this.activeRouteIndex),
+                    this.activeRouteIndex,
+                    this.candidates.size(),
+                    this.preferences,
+                    now
+            );
+        }
         rebuildShareGeometry();
+    }
+
+    private synchronized void applyJudgeVerdictToActiveTrip(
+            long reqSeq,
+            List<NavRoute> originalPlanned,
+            RouteJudgeClient.JudgeVerdict verdict,
+            String destLabel,
+            double[] destPos
+    ) {
+        if (startRequestSeq.get() != reqSeq || !this.active || this.previewOnly || this.localSession == null) {
+            return;
+        }
+        RouteJudgeClient.VerdictApplyResult applied =
+                RouteJudgeClient.applyVerdictToRoutes(originalPlanned, verdict);
+        if (!applied.filteredAny() && !applied.changed()) {
+            return;
+        }
+        boolean activeWasRejected = verdict.rejectedReasons().containsKey(this.activeRouteIndex);
+        long elapsedMs = System.currentTimeMillis() - this.activeTripStartedMs;
+        double travelledM = this.localSession.lastTravelledM();
+        // If active route was explicitly rejected right after start, seamlessly switch to approved option
+        if (activeWasRejected && elapsedMs <= 16_000L && travelledM < 30.0) {
+            this.candidates = NavTurnSimplifier.simplifyRoutes(applied.routes(), this.graph);
+            this.activeRouteIndex = 0;
+            this.localSession = createLocalSession(this.candidates, 0, this.preferences, destLabel, this.hudStyle, this.graph);
+            this.localSession.setPaused(this.paused);
+            rebuildShareGeometry();
+        } else if (applied.filteredAny() && !activeWasRejected) {
+            // Keep currently running route undisturbed, but quietly drop rejected alternates
+            int mappedIdx = applied.originalIndices().indexOf(this.activeRouteIndex);
+            if (mappedIdx >= 0) {
+                this.candidates = NavTurnSimplifier.simplifyRoutes(applied.routes(), this.graph);
+                this.activeRouteIndex = mappedIdx;
+                rebuildShareGeometry();
+            }
+        }
     }
 
     private static NavSession createLocalSession(List<NavRoute> routes, int idx, NavPreferences prefs,

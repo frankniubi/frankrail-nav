@@ -28,7 +28,8 @@ public record ClientCacheConfig(
         boolean showRoadMiniMap,
         boolean stripMapEnabled,
         String stripMapPosition,
-        int stripMapTransparency
+        int stripMapTransparency,
+        String navJudgeUrl
 ) {
     public static final String MODE_ROADS = "ROADS";
     public static final String MODE_NONE = "NONE";
@@ -44,6 +45,7 @@ public record ClientCacheConfig(
     public static final boolean DEFAULT_STRIP_MAP_ENABLED = true;
     public static final String DEFAULT_STRIP_MAP_POSITION = STRIP_MAP_TOP_HORIZONTAL;
     public static final int DEFAULT_STRIP_MAP_TRANSPARENCY = 15;
+    public static final String DEFAULT_NAV_JUDGE_URL = "https://mtrmap.mcbar.cc/nav-judge";
 
     public static final int[] EXPIRE_DAY_PRESETS = {7, 14, 30, 90, 0};
     public static final int[] MAX_CACHE_MB_PRESETS = {64, 128, 256, 512, 0};
@@ -59,6 +61,36 @@ public record ClientCacheConfig(
         hudStyle = hudStyle == null ? HudStyle.STANDARD : hudStyle;
         stripMapPosition = normalizeStripMapPosition(stripMapPosition);
         stripMapTransparency = Math.max(0, Math.min(80, Math.round(stripMapTransparency / 5f) * 5));
+        navJudgeUrl = navJudgeUrl == null ? DEFAULT_NAV_JUDGE_URL : navJudgeUrl.trim();
+    }
+
+    public ClientCacheConfig(
+            String mapLabelMode,
+            int cacheExpireDays,
+            int maxTileCacheMb,
+            int maxHistoryEntries,
+            NavPreferences navPreferences,
+            TravelProfile directSubProfile,
+            HudStyle hudStyle,
+            boolean showRoadMiniMap,
+            boolean stripMapEnabled,
+            String stripMapPosition,
+            int stripMapTransparency
+    ) {
+        this(
+                mapLabelMode,
+                cacheExpireDays,
+                maxTileCacheMb,
+                maxHistoryEntries,
+                navPreferences,
+                directSubProfile,
+                hudStyle,
+                showRoadMiniMap,
+                stripMapEnabled,
+                stripMapPosition,
+                stripMapTransparency,
+                DEFAULT_NAV_JUDGE_URL
+        );
     }
 
     public ClientCacheConfig(
@@ -170,7 +202,8 @@ public record ClientCacheConfig(
                 DEFAULT_SHOW_ROAD_MINIMAP,
                 DEFAULT_STRIP_MAP_ENABLED,
                 DEFAULT_STRIP_MAP_POSITION,
-                DEFAULT_STRIP_MAP_TRANSPARENCY
+                DEFAULT_STRIP_MAP_TRANSPARENCY,
+                DEFAULT_NAV_JUDGE_URL
         );
     }
 
@@ -208,64 +241,70 @@ public record ClientCacheConfig(
 
     public ClientCacheConfig withMapLabelMode(String mode) {
         return new ClientCacheConfig(normalizeMapLabelMode(mode), cacheExpireDays, maxTileCacheMb, maxHistoryEntries,
-                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency);
+                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency, navJudgeUrl);
     }
 
     public ClientCacheConfig withCacheExpireDays(int days) {
         return new ClientCacheConfig(mapLabelMode, Math.max(0, days), maxTileCacheMb, maxHistoryEntries,
-                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency);
+                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency, navJudgeUrl);
     }
 
     public ClientCacheConfig withMaxTileCacheMb(int mb) {
         return new ClientCacheConfig(mapLabelMode, cacheExpireDays, Math.max(0, mb), maxHistoryEntries,
-                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency);
+                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency, navJudgeUrl);
     }
 
     public ClientCacheConfig withMaxHistoryEntries(int entries) {
         return new ClientCacheConfig(mapLabelMode, cacheExpireDays, maxTileCacheMb, entries,
-                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency);
+                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency, navJudgeUrl);
     }
 
     public ClientCacheConfig withNavPreferences(NavPreferences prefs) {
         return new ClientCacheConfig(mapLabelMode, cacheExpireDays, maxTileCacheMb, maxHistoryEntries,
-                prefs, directSubProfile, hudStyle, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency);
+                prefs, directSubProfile, hudStyle, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency, navJudgeUrl);
     }
 
     public ClientCacheConfig withDirectSubProfile(TravelProfile directSub) {
         return new ClientCacheConfig(mapLabelMode, cacheExpireDays, maxTileCacheMb, maxHistoryEntries,
-                navPreferences, directSub, hudStyle, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency);
+                navPreferences, directSub, hudStyle, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency, navJudgeUrl);
     }
 
     public ClientCacheConfig withHudStyle(HudStyle style) {
         return new ClientCacheConfig(mapLabelMode, cacheExpireDays, maxTileCacheMb, maxHistoryEntries,
-                navPreferences, directSubProfile, style, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency);
+                navPreferences, directSubProfile, style, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency, navJudgeUrl);
     }
 
     public ClientCacheConfig withShowRoadMiniMap(boolean show) {
         return new ClientCacheConfig(mapLabelMode, cacheExpireDays, maxTileCacheMb, maxHistoryEntries,
-                navPreferences, directSubProfile, hudStyle, show, stripMapEnabled, stripMapPosition, stripMapTransparency);
+                navPreferences, directSubProfile, hudStyle, show, stripMapEnabled, stripMapPosition, stripMapTransparency, navJudgeUrl);
     }
 
     public ClientCacheConfig withStripMapEnabled(boolean enabled) {
         return new ClientCacheConfig(mapLabelMode, cacheExpireDays, maxTileCacheMb, maxHistoryEntries,
-                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, enabled, stripMapPosition, stripMapTransparency);
+                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, enabled, stripMapPosition, stripMapTransparency, navJudgeUrl);
     }
 
     public ClientCacheConfig withStripMapPosition(String position) {
         return new ClientCacheConfig(mapLabelMode, cacheExpireDays, maxTileCacheMb, maxHistoryEntries,
-                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, stripMapEnabled, normalizeStripMapPosition(position), stripMapTransparency);
+                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, stripMapEnabled, normalizeStripMapPosition(position), stripMapTransparency, navJudgeUrl);
     }
 
     public ClientCacheConfig withStripMapTransparency(int transparency) {
         return new ClientCacheConfig(mapLabelMode, cacheExpireDays, maxTileCacheMb, maxHistoryEntries,
-                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, stripMapEnabled, stripMapPosition, transparency);
+                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, stripMapEnabled, stripMapPosition, transparency, navJudgeUrl);
     }
 
     public ClientCacheConfig withStripMap(String position, int transparency) {
         String norm = normalizeStripMapPosition(position);
         boolean enabled = !STRIP_MAP_OFF.equals(norm);
         return new ClientCacheConfig(mapLabelMode, cacheExpireDays, maxTileCacheMb, maxHistoryEntries,
-                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, enabled, norm, transparency);
+                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, enabled, norm, transparency, navJudgeUrl);
+    }
+
+    public ClientCacheConfig withNavJudgeUrl(String url) {
+        return new ClientCacheConfig(mapLabelMode, cacheExpireDays, maxTileCacheMb, maxHistoryEntries,
+                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency,
+                url == null ? "" : url.trim());
     }
 
     /** Immutable fluent setter matching the strip-map config contract. */
@@ -286,12 +325,12 @@ public record ClientCacheConfig(
         };
         boolean enabled = !STRIP_MAP_OFF.equals(next);
         return new ClientCacheConfig(mapLabelMode, cacheExpireDays, maxTileCacheMb, maxHistoryEntries,
-                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, enabled, next, stripMapTransparency);
+                navPreferences, directSubProfile, hudStyle, showRoadMiniMap, enabled, next, stripMapTransparency, navJudgeUrl);
     }
 
     public ClientCacheConfig withPreferences(NavPreferences prefs, TravelProfile directSub, HudStyle style) {
         return new ClientCacheConfig(mapLabelMode, cacheExpireDays, maxTileCacheMb, maxHistoryEntries,
-                prefs, directSub, style, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency);
+                prefs, directSub, style, showRoadMiniMap, stripMapEnabled, stripMapPosition, stripMapTransparency, navJudgeUrl);
     }
 
     public ClientCacheConfig cycleExpireDays() {
@@ -392,8 +431,11 @@ public record ClientCacheConfig(
                 }
             }
 
+            String judgeUrl = obj.has("navJudgeUrl") && obj.get("navJudgeUrl").isJsonPrimitive()
+                    ? obj.get("navJudgeUrl").getAsString() : DEFAULT_NAV_JUDGE_URL;
+
             return new ClientCacheConfig(mode, expireDays, maxMb, maxHist, prefs, directSub, style,
-                    showMiniMap, stripEnabled, stripPos, stripTransparency);
+                    showMiniMap, stripEnabled, stripPos, stripTransparency, judgeUrl);
         } catch (Exception ignored) {
             return defaults();
         }
@@ -415,6 +457,7 @@ public record ClientCacheConfig(
         obj.addProperty("stripMapEnabled", stripMapEnabled);
         obj.addProperty("stripMapPosition", stripMapPosition);
         obj.addProperty("stripMapTransparency", stripMapTransparency);
+        obj.addProperty("navJudgeUrl", navJudgeUrl);
         DiskCachePruner.atomicWrite(configFile, NavNetworking.GSON.toJson(obj).getBytes(StandardCharsets.UTF_8));
     }
 

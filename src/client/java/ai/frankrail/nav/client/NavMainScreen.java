@@ -14,6 +14,7 @@ import ai.frankrail.nav.core.RoadEdge;
 import ai.frankrail.nav.core.SearchCandidate;
 import ai.frankrail.nav.core.StationExit;
 import ai.frankrail.nav.core.TravelProfile;
+import ai.frankrail.nav.net.RouteJudgeClient;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
@@ -27,6 +28,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -89,6 +91,7 @@ public final class NavMainScreen extends Screen {
     private boolean planningInProgress = false;
     private String planFailureReason = "";
     private List<NavRoute> plannedRoutes = List.of();
+    private Set<Integer> verifiedRouteIndices = Set.of();
     private int previewRouteIndex = 0;
 
     // Layout geometry
@@ -359,8 +362,10 @@ public final class NavMainScreen extends Screen {
         NavPreferences prefs = ClientNavState.effectivePreferencesForPlayer(this.client, state.preferences());
 
         int seq = planSeq.incrementAndGet();
+        final long genId = state.nextPlanGenerationId();
         this.planningInProgress = true;
         this.planFailureReason = "";
+        this.verifiedRouteIndices = Set.of();
 
         PLAN_EXECUTOR.execute(() -> {
             NavPlanResult result;
@@ -378,12 +383,39 @@ public final class NavMainScreen extends Screen {
                     }
                     this.planningInProgress = false;
                     if (finalResult != null && finalResult.ok() && !finalResult.routes().isEmpty()) {
-                        this.plannedRoutes = finalResult.routes();
+                        List<NavRoute> initialRoutes = List.copyOf(finalResult.routes());
+                        this.plannedRoutes = initialRoutes;
+                        this.verifiedRouteIndices = Set.of();
                         this.previewRouteIndex = Math.min(this.previewRouteIndex, this.plannedRoutes.size() - 1);
                         this.planFailureReason = "";
                         mapCanvas.setRoutes(this.plannedRoutes, this.previewRouteIndex, true, sx, sz);
+
+                        // Non-blocking Layer 2 route verification (zero UI freeze; seamless update if still current)
+                        state.evaluateRoutesAsync(
+                                genId, prefs, sx, sy, sz, startUnknownY,
+                                dest.x(), dest.y(), dest.z(), dest.titleZh(),
+                                initialRoutes,
+                                verdict -> {
+                                    if (planSeq.get() != seq) {
+                                        return;
+                                    }
+                                    RouteJudgeClient.VerdictApplyResult applied =
+                                            RouteJudgeClient.applyVerdictToRoutes(initialRoutes, verdict);
+                                    if (!applied.routes().isEmpty()) {
+                                        int prevOrig = Math.max(0, Math.min(this.previewRouteIndex, initialRoutes.size() - 1));
+                                        int mappedSel = applied.originalIndices().indexOf(prevOrig);
+                                        this.plannedRoutes = applied.routes();
+                                        this.verifiedRouteIndices = applied.verifiedNewIndices();
+                                        this.previewRouteIndex = mappedSel >= 0 ? mappedSel : 0;
+                                        if (applied.changed() || applied.filteredAny()) {
+                                            mapCanvas.setRoutes(this.plannedRoutes, this.previewRouteIndex, false, sx, sz);
+                                        }
+                                    }
+                                }
+                        );
                     } else {
                         this.plannedRoutes = List.of();
+                        this.verifiedRouteIndices = Set.of();
                         String rawErr = (finalResult != null && !finalResult.failureReasonZh().isBlank())
                                 ? finalResult.failureReasonZh() : "";
                         this.planFailureReason = NavTextFormatter.localizeFailureReason(
@@ -1107,16 +1139,26 @@ public final class NavMainScreen extends Screen {
             int infoX = x + 7;
             int infoMaxW = Math.max(60, btnX - infoX - 6);
 
-            // Row 1: Route Badge + ETA + Dist + Transfers
+            // Row 1: Route Badge + optional subtle Verified pill + ETA + Dist + Transfers
             String badgeTxt = state.formatRouteLabel(route, i);
             int bCol = (i == 0) ? 0xFF00A878 : 0xFF334155;
             int bw = NavDrawUtil.drawBadgePill(ctx, this.textRenderer, infoX, cy + 5,
                     NavDrawUtil.trimToWidth(this.textRenderer, badgeTxt, Math.min(82, infoMaxW / 2)),
                     bCol, 0xFFFFFFFF);
 
+            int ex = infoX + bw + 5;
+            if (verifiedRouteIndices.contains(i)) {
+                String verTxt = "✓ " + Text.translatable("screen.frankrail_nav.route_verified").getString();
+                int vw = this.textRenderer.getWidth(verTxt) + 6;
+                if (ex + vw + 44 < infoX + infoMaxW) {
+                    int drawnVw = NavDrawUtil.drawBadgePill(ctx, this.textRenderer, ex, cy + 5,
+                            verTxt, 0xFF065F46, 0xFFA7F3D0);
+                    ex += drawnVw + 5;
+                }
+            }
+
             String etaStr = Text.translatable("hud.frankrail_nav.eta_prefix",
                     NavDrawUtil.formatDuration(route.totalDurationSec())).getString();
-            int ex = infoX + bw + 6;
             ctx.drawTextWithShadow(this.textRenderer, etaStr, ex, cy + 7, 0xFFF8FAFC);
             ex += this.textRenderer.getWidth(etaStr) + 6;
 

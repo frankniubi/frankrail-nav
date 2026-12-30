@@ -147,6 +147,7 @@
   "screen.frankrail_nav.transfers_count": "%d transfers",
   "screen.frankrail_nav.route_dist": "%s total",
   "screen.frankrail_nav.stops_badge": "%d stops",
+  "screen.frankrail_nav.route_verified": "Verified",
 
   "screen.frankrail_nav.cat.exit": "Exit",
   "screen.frankrail_nav.cat.road": "Road",

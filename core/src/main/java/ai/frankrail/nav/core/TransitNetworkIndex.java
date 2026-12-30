@@ -88,6 +88,14 @@ public final class TransitNetworkIndex {
             this.refZ = refZ;
         }
 
+        public long stationId() {
+            return stationId;
+        }
+
+        public String nameZh() {
+            return nameZh;
+        }
+
         public double minDistToPlatform3d(double px, double py, double pz) {
             double best = Double.POSITIVE_INFINITY;
             for (TransitStop p : platforms) {
