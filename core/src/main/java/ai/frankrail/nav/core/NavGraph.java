@@ -45,6 +45,10 @@ public final class NavGraph {
     private final Map<Long, TransitRoute> routeById;
     private final Map<Long, TransitStop> platformById;
     private final Map<HopKey, RailHopGeometry> railHopMap;
+    private final Map<String, int[]> roadEdgesByCanonicalName;
+    private final ExitRole.ExitSemantics exitSemantics;
+    private final MlWeightsOverlay mlWeights;
+    private volatile TransitNetworkIndex cachedTransitIndex;
 
     private record HopKey(long fromPlatformId, long toPlatformId) {}
 
@@ -206,6 +210,9 @@ public final class NavGraph {
         this.routeById = buildRouteById(rawRoutes);
         this.platformById = buildPlatformById(rawRoutes);
         this.railHopMap = buildRailHopMap(safeHops);
+        this.roadEdgesByCanonicalName = buildRoadEdgesByName(this.edgeArray);
+        this.exitSemantics = ExitRole.ExitSemantics.loadBundledOrFallback();
+        this.mlWeights = MlWeightsOverlay.EMPTY;
     }
 
     private NavGraph(
@@ -231,7 +238,10 @@ public final class NavGraph {
             Map<Long, List<StationExit>> exitsByStation,
             Map<Long, TransitRoute> routeById,
             Map<Long, TransitStop> platformById,
-            Map<HopKey, RailHopGeometry> railHopMap
+            Map<HopKey, RailHopGeometry> railHopMap,
+            Map<String, int[]> roadEdgesByCanonicalName,
+            ExitRole.ExitSemantics exitSemantics,
+            MlWeightsOverlay mlWeights
     ) {
         this.nodes = nodes;
         this.edges = edges;
@@ -256,6 +266,9 @@ public final class NavGraph {
         this.routeById = routeById;
         this.platformById = platformById;
         this.railHopMap = railHopMap;
+        this.roadEdgesByCanonicalName = roadEdgesByCanonicalName;
+        this.exitSemantics = exitSemantics == null ? ExitRole.ExitSemantics.FALLBACK_ONLY : exitSemantics;
+        this.mlWeights = mlWeights == null ? MlWeightsOverlay.EMPTY : mlWeights;
     }
 
     public List<NavNode> nodes() {
@@ -381,6 +394,50 @@ public final class NavGraph {
 
     public List<StationExit> exitsForStation(long stationId) {
         return exitsByStation.getOrDefault(stationId, List.of());
+    }
+
+    public ExitRole exitRoleOf(StationExit exit) {
+        return exitSemantics.roleOf(exit);
+    }
+
+    public ExitRole.ExitSemantics exitSemantics() {
+        return exitSemantics;
+    }
+
+    public MlWeightsOverlay mlWeights() {
+        return mlWeights;
+    }
+
+    /** Lazily built flat CSR transit + station-area + subnetwork street-link index (< 6 ms). */
+    public TransitNetworkIndex transitIndex() {
+        TransitNetworkIndex idx = cachedTransitIndex;
+        if (idx == null) {
+            synchronized (this) {
+                idx = cachedTransitIndex;
+                if (idx == null) {
+                    idx = TransitNetworkIndex.build(this);
+                    cachedTransitIndex = idx;
+                }
+            }
+        }
+        return idx;
+    }
+
+    /** Returns all road edge indices whose canonical Chinese road name equals {@code canonicalNameZh}. */
+    public int[] roadEdgeIndicesByCanonicalName(String canonicalNameZh) {
+        if (canonicalNameZh == null || canonicalNameZh.isBlank() || roadEdgesByCanonicalName.isEmpty()) {
+            return new int[0];
+        }
+        int[] found = roadEdgesByCanonicalName.get(canonicalNameZh.trim());
+        return found != null ? found : new int[0];
+    }
+
+    /** OTP2-style StationArea check for NavSession platform guidance and in-station boarding. */
+    public boolean isPlayerInsideStationArea(double px, double py, double pz, long stationId) {
+        if (stationId == 0L) return false;
+        TransitNetworkIndex idx = transitIndex();
+        boolean onOutdoorRoad = TransitNetworkIndex.isOnConnectedOutdoorRoad(this, px, py, pz);
+        return idx.isPlayerInsideStation(this, px, py, pz, stationId, onOutdoorRoad);
     }
 
     /**
@@ -818,7 +875,8 @@ public final class NavGraph {
                 nodeArray, updated, adjOffsets, adjEdgeIds, adjToNodes,
                 driveComponent, driveComponentSize, walkComponent, walkComponentSize,
                 maxDriveComponentSize, maxWalkComponentSize,
-                roadGrid, exitGrid, exitsByStation, routeById, platformById, railHopMap
+                roadGrid, exitGrid, exitsByStation, routeById, platformById, railHopMap,
+                buildRoadEdgesByName(updated), exitSemantics, mlWeights
         );
     }
 
@@ -830,7 +888,8 @@ public final class NavGraph {
                 nodeArray, edgeArray, adjOffsets, adjEdgeIds, adjToNodes,
                 driveComponent, driveComponentSize, walkComponent, walkComponentSize,
                 maxDriveComponentSize, maxWalkComponentSize,
-                roadGrid, exitGrid, exitsByStation, buildRouteById(arr), buildPlatformById(arr), railHopMap
+                roadGrid, exitGrid, exitsByStation, buildRouteById(arr), buildPlatformById(arr), railHopMap,
+                roadEdgesByCanonicalName, exitSemantics, mlWeights
         );
     }
 
@@ -842,7 +901,35 @@ public final class NavGraph {
                 nodeArray, edgeArray, adjOffsets, adjEdgeIds, adjToNodes,
                 driveComponent, driveComponentSize, walkComponent, walkComponentSize,
                 maxDriveComponentSize, maxWalkComponentSize,
-                roadGrid, exitGrid, exitsByStation, routeById, platformById, buildRailHopMap(arr)
+                roadGrid, exitGrid, exitsByStation, routeById, platformById, buildRailHopMap(arr),
+                roadEdgesByCanonicalName, exitSemantics, mlWeights
+        );
+    }
+
+    /** Returns an immutable copy sharing base road arrays with updated AI-verified exit semantics. */
+    public NavGraph withExitSemantics(ExitRole.ExitSemantics semantics) {
+        return new NavGraph(
+                nodes, edges, exits, transitRoutes, railHopGeometries, versionHash,
+                nodeArray, edgeArray, adjOffsets, adjEdgeIds, adjToNodes,
+                driveComponent, driveComponentSize, walkComponent, walkComponentSize,
+                maxDriveComponentSize, maxWalkComponentSize,
+                roadGrid, exitGrid, exitsByStation, routeById, platformById, railHopMap,
+                roadEdgesByCanonicalName,
+                semantics == null ? ExitRole.ExitSemantics.FALLBACK_ONLY : semantics,
+                mlWeights
+        );
+    }
+
+    /** Returns an immutable copy sharing base road arrays with Layer 3 ML learned weights (< 2 ms). */
+    public NavGraph withMlWeights(MlWeightsOverlay overlay) {
+        return new NavGraph(
+                nodes, edges, exits, transitRoutes, railHopGeometries, versionHash,
+                nodeArray, edgeArray, adjOffsets, adjEdgeIds, adjToNodes,
+                driveComponent, driveComponentSize, walkComponent, walkComponentSize,
+                maxDriveComponentSize, maxWalkComponentSize,
+                roadGrid, exitGrid, exitsByStation, routeById, platformById, railHopMap,
+                roadEdgesByCanonicalName, exitSemantics,
+                overlay == null ? MlWeightsOverlay.EMPTY : overlay
         );
     }
 
@@ -1004,6 +1091,29 @@ public final class NavGraph {
             }
         }
         return Collections.unmodifiableMap(map);
+    }
+
+    private static Map<String, int[]> buildRoadEdgesByName(RoadEdge[] edges) {
+        if (edges == null || edges.length == 0) {
+            return Map.of();
+        }
+        Map<String, IntBuf> acc = new HashMap<>(2048);
+        for (int i = 0; i < edges.length; i++) {
+            RoadEdge e = edges[i];
+            if (e == null || e.passability() == Passability.WATER) continue;
+            String nm = NavTarget.canonicalRoadName(e.nameZh());
+            if (!nm.isEmpty()) {
+                acc.computeIfAbsent(nm, k -> new IntBuf()).add(i);
+            }
+        }
+        if (acc.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, int[]> out = new HashMap<>(acc.size() * 4 / 3 + 8);
+        for (Map.Entry<String, IntBuf> en : acc.entrySet()) {
+            out.put(en.getKey(), en.getValue().toTrimmedArray());
+        }
+        return Collections.unmodifiableMap(out);
     }
 
     private static int ufFind(int[] p, int a) {

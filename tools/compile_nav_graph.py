@@ -975,14 +975,14 @@ def purge_mtr_false_roads(
     edges: list[tuple],
     edge_meta: list[tuple[bool, str, bool, bool, bool]],
     tr_data: dict,
-) -> tuple[list[tuple[int, float, float, float, int]], list[tuple], dict]:
+) -> tuple[list[tuple[int, float, float, float, int]], list[tuple], list[tuple[bool, str, bool, bool, bool]], dict]:
     """Layer 3 (#239): Deterministic F1..F7 MTR station/platform/canopy/rail false-road purge,
     Guard N1 isolated *高架 name strip, offensive stem filter, and orphan 0-degree node compaction."""
     t0 = time.perf_counter()
     raw_pull_path = repo_root / "work/nav_recon/signs_transit/_raw_pull.json.gz"
     rails_path = repo_root / "work/nav_recon/roads/_rails_ref.json"
     if not raw_pull_path.is_file():
-        return nodes, edges, {"skipped": "missing _raw_pull.json.gz"}
+        return nodes, edges, edge_meta, {"skipped": "missing _raw_pull.json.gz"}
 
     # 1. Build street-mode (light_rail / bus) platform ID set from transit_exits.json
     street_mode_pids: set[int] = set()
@@ -1136,16 +1136,17 @@ def purge_mtr_false_roads(
     viaduct_name_stripped = 0
     offensive_stripped = 0
     kept_edges: list[tuple] = []
+    kept_edge_meta: list[tuple[bool, str, bool, bool, bool]] = []
 
     VIADUCT_SUFFIXES = ("高架", "跨线桥", "立交桥", "联络桥")
 
     for ei, e in enumerate(edges):
         eid, u, v, length_m, width_m, pass_ord, layer_ord, proposed, arch, name_zh, name_en, flat_xyz = e
-        is_existing, name_origin, has_mark, has_auto, has_tram = (
-            edge_meta[ei] if ei < len(edge_meta) else (False, "", False, False, False)
-        )
+        em_tuple = edge_meta[ei] if ei < len(edge_meta) else (False, "", False, False, False)
+        is_existing, name_origin, has_mark, has_auto, has_tram = em_tuple
         if pass_ord == 3:
             kept_edges.append(e)
+            kept_edge_meta.append(em_tuple)
             continue
 
         rt_c = uf_nw.find(u)
@@ -1294,6 +1295,7 @@ def purge_mtr_false_roads(
             eid, u, v, length_m, width_m, pass_ord, layer_ord, new_prop,
             arch, new_zh, new_en, flat_xyz
         ))
+        kept_edge_meta.append(em_tuple)
 
     # 6. Drop orphan 0-degree nodes & compact dense IDs 0..N'-1
     used_nodes: set[int] = set()
@@ -1332,7 +1334,137 @@ def purge_mtr_false_roads(
         f"in {stats_purge['elapsed_sec']:.2f}s",
         flush=True,
     )
-    return new_nodes, new_edges, stats_purge
+    return new_nodes, new_edges, kept_edge_meta, stats_purge
+
+
+def prune_micro_stubs(
+    nodes: list[tuple[int, float, float, float, int]],
+    edges: list[tuple],
+    edge_meta: list[tuple[bool, str, bool, bool, bool]],
+    tr_data: dict,
+    max_comp_nodes: int = 3,
+    max_comp_len_m: float = 25.0,
+    exit_guard_radius_m: float = 80.0,
+) -> tuple[list[tuple[int, float, float, float, int]], list[tuple], dict]:
+    """GraphHopper PrepareRoutingSubnetworks micro-stub pruning (v6 Section 1D).
+
+    Prunes ONLY unroutable tiny disconnected noise stubs matching ALL of:
+      - non-water walk component has <= `max_comp_nodes` nodes (default 3)
+      - total component road length < `max_comp_len_m` (default 25m)
+      - NO edge in component is EXISTING / DIRECT_SIGN / MANUAL_OVERRIDE / has_mark / has_auto
+      - NO StationExit lies within `exit_guard_radius_m` (default 80m) XZ of any node in component
+    """
+    t0 = time.perf_counter()
+    n_nodes = len(nodes)
+    uf_nw = UnionFind(n_nodes)
+    deg_nw = [0] * n_nodes
+    for e in edges:
+        if e[5] == 3:
+            continue
+        uf_nw.union(e[1], e[2])
+        deg_nw[e[1]] += 1
+        deg_nw[e[2]] += 1
+
+    comp_nodes: dict[int, list[int]] = collections.defaultdict(list)
+    for nid in range(n_nodes):
+        if deg_nw[nid] > 0:
+            comp_nodes[uf_nw.find(nid)].append(nid)
+
+    comp_len: dict[int, float] = collections.defaultdict(float)
+    comp_protected: set[int] = set()
+    for ei, e in enumerate(edges):
+        if e[5] == 3:
+            continue
+        rc = uf_nw.find(e[1])
+        comp_len[rc] += float(e[3])
+        is_existing, name_origin, has_mark, has_auto, _ = (
+            edge_meta[ei] if ei < len(edge_meta) else (False, "", False, False, False)
+        )
+        if is_existing or has_mark or has_auto or name_origin in ("DIRECT_SIGN", "MANUAL_OVERRIDE"):
+            comp_protected.add(rc)
+
+    # Spatial grid (80m) over all StationExits to preserve every station-adjacent path
+    exit_grid: dict[tuple[int, int], list[tuple[float, float]]] = collections.defaultdict(list)
+    for st in tr_data.get("stations", []):
+        for ex in st.get("exits", []):
+            ex_x, ex_z = float(ex["x"]), float(ex["z"])
+            exit_grid[(int(math.floor(ex_x / 80.0)), int(math.floor(ex_z / 80.0)))].append((ex_x, ex_z))
+
+    r_guard_sq = exit_guard_radius_m * exit_guard_radius_m
+    pruned_comps: set[int] = set()
+    for rc, nlist in comp_nodes.items():
+        if len(nlist) > max_comp_nodes:
+            continue
+        if comp_len[rc] >= max_comp_len_m:
+            continue
+        if rc in comp_protected:
+            continue
+        near_exit = False
+        for nid in nlist:
+            _, nx, _, nz, _ = nodes[nid]
+            gx, gz = int(math.floor(nx / 80.0)), int(math.floor(nz / 80.0))
+            for dgx in (-1, 0, 1):
+                for dgz in (-1, 0, 1):
+                    for ex_x, ex_z in exit_grid.get((gx + dgx, gz + dgz), ()):
+                        if (nx - ex_x) ** 2 + (nz - ex_z) ** 2 <= r_guard_sq:
+                            near_exit = True
+                            break
+                    if near_exit:
+                        break
+                if near_exit:
+                    break
+            if near_exit:
+                break
+        if not near_exit:
+            pruned_comps.add(rc)
+
+    if not pruned_comps:
+        return nodes, edges, {
+            "pruned_components": 0,
+            "pruned_edges": 0,
+            "pruned_nodes": 0,
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+        }
+
+    kept_edges: list[tuple] = []
+    pruned_edges = 0
+    for e in edges:
+        if e[5] != 3 and uf_nw.find(e[1]) in pruned_comps:
+            pruned_edges += 1
+            continue
+        kept_edges.append(e)
+
+    used_nodes: set[int] = set()
+    for e in kept_edges:
+        used_nodes.add(e[1])
+        used_nodes.add(e[2])
+
+    old_to_new: dict[int, int] = {}
+    new_nodes: list[tuple[int, float, float, float, int]] = []
+    for nid, nx, ny, nz, nlyr in nodes:
+        if nid in used_nodes:
+            new_id = len(new_nodes)
+            old_to_new[nid] = new_id
+            new_nodes.append((new_id, nx, ny, nz, nlyr))
+
+    new_edges: list[tuple] = [
+        (idx_e, old_to_new[e[1]], old_to_new[e[2]], *e[3:])
+        for idx_e, e in enumerate(kept_edges)
+    ]
+    pruned_nodes = len(nodes) - len(new_nodes)
+    stats = {
+        "pruned_components": len(pruned_comps),
+        "pruned_edges": pruned_edges,
+        "pruned_nodes": pruned_nodes,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+    }
+    print(
+        f"[micro-stub-prune] Pruned {len(pruned_comps):,d} tiny unroutable noise stubs "
+        f"({pruned_edges:,d} edges, {pruned_nodes:,d} nodes; kept all EXISTING/signed/exit-near roads) "
+        f"in {stats['elapsed_sec']:.2f}s",
+        flush=True,
+    )
+    return new_nodes, new_edges, stats
 
 
 def corridor_centroid(rd: dict) -> tuple[float, float, float]:
@@ -1837,7 +1969,10 @@ def compile_graph(
                     heapq.heappush(pq, (nd, nb))
         return False
 
-    rejected_connectors_by_tier = {"tier0": tier0_rejected_vox, "tier1": 0, "tier2": 0, "tier3": 0, "tier4": 0}
+    rejected_connectors_by_tier = {
+        "tier0": tier0_rejected_vox, "tier0b": 0, "tier1": 0, "tier2": 0, "tier3": 0,
+        "tier4": 0, "tier4b": 0, "tier4c": 0,
+    }
 
     def add_verified_connector(
         u: int,
@@ -2248,8 +2383,529 @@ def compile_graph(
                 break
 
     print(f"[stage 4-t4] Tier4 added={tier4_added}, rej={rejected_connectors_by_tier['tier4']}, hyb={verifier.hybrid_fallback_hits}, can={verifier.canopy_bridge_hits} in {time.perf_counter()-t0:.1f}s", flush=True)
+
+    # -------------------------------------------------------------------------
+    # v6 Section 1D: Voxel-Verified Micro-Gap, Vertical-Portal & District-Island Healing
+    # -------------------------------------------------------------------------
+
+    # 4a-1. Tier 4b: Vertical Portal / Stair / Ramp Island Healing (<= 16m XZ, |dy| <= 12m WALK / <= 8m DRIVE)
+    tier4b_drv_added = 0
+    tier4b_wlk_added = 0
+    comp_sz_drv_4b = collections.Counter(uf_drv.find(i) for i in range(len(nodes)) if deg_drv[i] > 0)
+    comp_sz_all_4b = collections.Counter(uf_all.find(i) for i in range(len(nodes)) if deg_all[i] > 0)
+
+    grid4b_drv: dict[tuple[int, int], list[int]] = collections.defaultdict(list)
+    grid4b_all: dict[tuple[int, int], list[int]] = collections.defaultdict(list)
+    for idx, x, y, z, _ in nodes:
+        ck4b = (int(math.floor(x / 18.0)), int(math.floor(z / 18.0)))
+        if deg_drv[idx] > 0:
+            grid4b_drv[ck4b].append(idx)
+        if deg_all[idx] > 0 and idx in end_seg_all and end_seg_all[idx][4] != 3:
+            grid4b_all[ck4b].append(idx)
+
+    # 4b-DRIVE: island drivable node -> strictly larger drivable component (<= 16m XZ, |dy| <= 8.0m, grade <= 0.42)
+    island_drv_nodes = [
+        i for i in range(len(nodes))
+        if deg_drv[i] in (1, 2) and i in end_seg_drv and comp_sz_drv_4b[uf_drv.find(i)] < 10000
+    ]
+    island_drv_nodes.sort(key=lambda i: (-comp_sz_drv_4b[uf_drv.find(i)], deg_drv[i]))
+    drv_4b_bridges: dict[int, list[tuple[float, float]]] = collections.defaultdict(list)
+    for u in island_drv_nodes:
+        ru = uf_drv.find(u)
+        su_sz = comp_sz_drv_4b[ru]
+        _, ux, uy, uz, _ = nodes[u]
+        if any((ux - bx) ** 2 + (uz - bz) ** 2 < 24.0 * 24.0 for bx, bz in drv_4b_bridges[ru]):
+            continue
+        gx, gz = int(math.floor(ux / 18.0)), int(math.floor(uz / 18.0))
+        cands_4bd: list[tuple[float, int]] = []
+        for dx in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                for v in grid4b_drv.get((gx + dx, gz + dz), ()):
+                    rv = uf_drv.find(v)
+                    if rv == ru or comp_sz_drv_4b[rv] <= su_sz:
+                        continue
+                    _, vx, vy, vz, _ = nodes[v]
+                    d2 = (ux - vx) ** 2 + (uz - vz) ** 2
+                    if d2 > 16.0 * 16.0 or d2 < 0.25:
+                        continue
+                    dist2d = math.sqrt(d2)
+                    dy = abs(uy - vy)
+                    if dy > 8.0 or (dist2d < 3.0 and dy > 1.5) or (dy / max(dist2d, 1.0)) > 0.42:
+                        continue
+                    cands_4bd.append((d2 + dy * dy, v))
+        cands_4bd.sort(key=lambda t: t[0])
+        su_info = end_seg_drv[u]
+        for _, cand_v in cands_4bd[:2]:
+            if uf_drv.find(u) == uf_drv.find(cand_v):
+                break
+            sv_info = end_seg_drv.get(cand_v)
+            if sv_info is None:
+                continue
+            if add_verified_connector(
+                u, cand_v, su_info[4], sv_info[4], 1, su_info[5], segment_archetype_str(su_info[0]),
+                su_info[2] or sv_info[2], su_info[3] or sv_info[3], "tier4b", allow_k2_max=22,
+            ):
+                tier4b_drv_added += 1
+                drv_4b_bridges[ru].append((ux, uz))
+                new_root = uf_drv.find(u)
+                comp_sz_drv_4b[new_root] = comp_sz_drv_4b[ru] + comp_sz_drv_4b[uf_drv.find(cand_v)]
+                break
+
+    # 4b-WALK: walk island node -> strictly larger walk component (<= 16m XZ, |dy| <= 12.0m, grade <= 0.85, strict PEDESTRIAN)
+    island_wlk_nodes = [
+        i for i in range(len(nodes))
+        if deg_all[i] > 0 and i in end_seg_all and end_seg_all[i][4] != 3 and comp_sz_all_4b[uf_all.find(i)] < 10000
+    ]
+    island_wlk_nodes.sort(key=lambda i: (-comp_sz_all_4b[uf_all.find(i)], deg_all[i]))
+    wlk_4b_bridges: dict[int, list[tuple[float, float]]] = collections.defaultdict(list)
+    for u in island_wlk_nodes:
+        ru = uf_all.find(u)
+        su_sz = comp_sz_all_4b[ru]
+        _, ux, uy, uz, _ = nodes[u]
+        if any((ux - bx) ** 2 + (uz - bz) ** 2 < 24.0 * 24.0 for bx, bz in wlk_4b_bridges[ru]):
+            continue
+        gx, gz = int(math.floor(ux / 18.0)), int(math.floor(uz / 18.0))
+        cands_4bw: list[tuple[float, int]] = []
+        for dx in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                for v in grid4b_all.get((gx + dx, gz + dz), ()):
+                    rv = uf_all.find(v)
+                    if rv == ru or comp_sz_all_4b[rv] <= su_sz:
+                        continue
+                    _, vx, vy, vz, _ = nodes[v]
+                    d2 = (ux - vx) ** 2 + (uz - vz) ** 2
+                    if d2 > 16.0 * 16.0 or d2 < 0.25:
+                        continue
+                    dist2d = math.sqrt(d2)
+                    dy = abs(uy - vy)
+                    if dy > 12.0 or (dist2d < 2.0 and dy > 2.5) or (dy / max(dist2d, 1.0)) > 0.85:
+                        continue
+                    cands_4bw.append((d2 + dy * dy * 0.5, v))
+        cands_4bw.sort(key=lambda t: t[0])
+        su_info = end_seg_all[u]
+        for _, cand_v in cands_4bw[:2]:
+            if uf_all.find(u) == uf_all.find(cand_v):
+                break
+            sv_info = end_seg_all.get(cand_v)
+            if sv_info is None:
+                continue
+            arch_4bw = "stairway" if abs(uy - nodes[cand_v][2]) >= 2.5 else "pedestrian_footpath_plaza"
+            if add_verified_connector(
+                u, cand_v, 2, 2, 2, su_info[5], arch_4bw,
+                su_info[2] or sv_info[2], su_info[3] or sv_info[3], "tier4b", allow_k2_max=24,
+            ):
+                tier4b_wlk_added += 1
+                wlk_4b_bridges[ru].append((ux, uz))
+                new_root = uf_all.find(u)
+                comp_sz_all_4b[new_root] = comp_sz_all_4b[ru] + comp_sz_all_4b[uf_all.find(cand_v)]
+                break
+
+    tier4b_added = tier4b_drv_added + tier4b_wlk_added
+    print(
+        f"[stage 4-t4b] Tier4b vertical/stair island healing: drv={tier4b_drv_added}, wlk={tier4b_wlk_added}, "
+        f"rej={rejected_connectors_by_tier['tier4b']} in {time.perf_counter()-t0:.1f}s",
+        flush=True,
+    )
+
+    # 4a-2. Tier 0b: Island-to-Larger-Component Co-Planar T-Junction Healing (<= 12.0m, |dy| <= 3.5m, DRIVE & WALK)
+    comp_sz_drv_0b = collections.Counter(uf_drv.find(i) for i in range(len(nodes)) if deg_drv[i] > 0)
+    comp_sz_all_0b = collections.Counter(uf_all.find(i) for i in range(len(nodes)) if deg_all[i] > 0)
+
+    t0b_grid_drv: dict[tuple[int, int], list[tuple[int, int, float, float, float]]] = collections.defaultdict(list)
+    t0b_grid_all: dict[tuple[int, int], list[tuple[int, int, float, float, float]]] = collections.defaultdict(list)
+    for ei, e in enumerate(edges):
+        if e[5] == 3:
+            continue
+        is_drv_e = e[5] in (0, 1) and e[8] != "stairway"
+        fxyz = e[11]
+        npts = len(fxyz) // 3
+        for pi in range(npts - 1):
+            x0, y0, z0 = fxyz[pi * 3], fxyz[pi * 3 + 1], fxyz[pi * 3 + 2]
+            x1, y1, z1 = fxyz[(pi + 1) * 3], fxyz[(pi + 1) * 3 + 1], fxyz[(pi + 1) * 3 + 2]
+            seg_d = math.hypot(x1 - x0, z1 - z0)
+            steps = max(1, int(math.ceil(seg_d / 4.0)))
+            for s_i in range(steps + 1):
+                t = s_i / steps
+                px, py, pz = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, z0 + (z1 - z0) * t
+                gk = (int(math.floor(px / 14.0)), int(math.floor(pz / 14.0)))
+                t0b_grid_all[gk].append((ei, pi, px, py, pz))
+                if is_drv_e:
+                    t0b_grid_drv[gk].append((ei, pi, px, py, pz))
+
+    pending_splits_0b: dict[int, list[tuple[float, int, int, float, float, float, int, list[list[float]], float]]] = collections.defaultdict(list)
+    t0b_claimed_drv_islands: set[int] = set()
+    t0b_claimed_wlk_islands: set[int] = set()
+    t0b_used_u: set[int] = set()
+
+    # Pass 0b-DRIVE first (preserves drivable capability where both sides & voxels are drivable)
+    drv_0b_nodes = [
+        i for i in range(len(nodes))
+        if deg_drv[i] > 0 and i in end_seg_drv and comp_sz_drv_0b[uf_drv.find(i)] < 10000
+    ]
+    drv_0b_nodes.sort(key=lambda i: (-comp_sz_drv_0b[uf_drv.find(i)], deg_drv[i]))
+    for u in drv_0b_nodes:
+        ru = uf_drv.find(u)
+        if ru in t0b_claimed_drv_islands:
+            continue
+        su_sz = comp_sz_drv_0b[ru]
+        _, ux, uy, uz, _ = nodes[u]
+        upass_u = end_seg_drv[u][4]
+        gx, gz = int(math.floor(ux / 14.0)), int(math.floor(uz / 14.0))
+        best = None
+        for dx in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                for (ei, pi, px, py, pz) in t0b_grid_drv.get((gx + dx, gz + dz), ()):
+                    e = edges[ei]
+                    if e[1] == u or e[2] == u:
+                        continue
+                    re_d = uf_drv.find(e[1])
+                    if re_d == ru or comp_sz_drv_0b[re_d] <= su_sz:
+                        continue
+                    if abs(py - uy) > 3.5:
+                        continue
+                    d2 = (px - ux) ** 2 + (pz - uz) ** 2
+                    if d2 <= 12.0 * 12.0 and (best is None or d2 < best[0]):
+                        best = (d2, ei, pi, px, py, pz)
+        if best is None:
+            continue
+        _, ei, pi, px, py, pz = best
+        e = edges[ei]
+        nu_e, nv_e = nodes[e[1]], nodes[e[2]]
+        if math.hypot(px - nu_e[1], pz - nu_e[3]) <= 3.0 or math.hypot(px - nv_e[1], pz - nv_e[3]) <= 3.0:
+            continue
+        vres = verifier.verify_corridor_voxel_path(ux, uy, uz, px, py, pz, req_max_ord=1, allow_k2_max=18)
+        if vres is None:
+            rejected_connectors_by_tier["tier0b"] += 1
+            continue
+        int_ord, vpoly, varc = vres
+        vpoly = subdivide_steep_chords(vpoly, max_vert_step=4.0)
+        c_pass_0b = max(upass_u, e[5], int_ord)
+        if verifier.verify_scanned_polyline(vpoly, e[4], c_pass_0b) > 1:
+            rejected_connectors_by_tier["tier0b"] += 1
+            continue
+        fxyz = e[11]
+        along = 0.0
+        for k_i in range(pi):
+            along += math.hypot(fxyz[(k_i + 1) * 3] - fxyz[k_i * 3], fxyz[(k_i + 1) * 3 + 2] - fxyz[k_i * 3 + 2])
+        along += math.hypot(px - fxyz[pi * 3], pz - fxyz[pi * 3 + 2])
+        pending_splits_0b[ei].append((along, pi, u, px, py, pz, c_pass_0b, vpoly, varc))
+        t0b_claimed_drv_islands.add(ru)
+        t0b_claimed_wlk_islands.add(uf_all.find(u))
+        t0b_used_u.add(u)
+
+    # Pass 0b-WALK for remaining walk islands (<= 12.0m, |dy| <= 3.5m -> conservative PEDESTRIAN)
+    wlk_0b_nodes = [
+        i for i in range(len(nodes))
+        if deg_all[i] > 0 and i not in t0b_used_u and i in end_seg_all
+        and end_seg_all[i][4] != 3 and comp_sz_all_0b[uf_all.find(i)] < 10000
+    ]
+    wlk_0b_nodes.sort(key=lambda i: (-comp_sz_all_0b[uf_all.find(i)], deg_all[i]))
+    for u in wlk_0b_nodes:
+        ru = uf_all.find(u)
+        if ru in t0b_claimed_wlk_islands:
+            continue
+        su_sz = comp_sz_all_0b[ru]
+        _, ux, uy, uz, _ = nodes[u]
+        gx, gz = int(math.floor(ux / 14.0)), int(math.floor(uz / 14.0))
+        best = None
+        for dx in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                for (ei, pi, px, py, pz) in t0b_grid_all.get((gx + dx, gz + dz), ()):
+                    e = edges[ei]
+                    if e[1] == u or e[2] == u:
+                        continue
+                    re_w = uf_all.find(e[1])
+                    if re_w == ru or comp_sz_all_0b[re_w] <= su_sz:
+                        continue
+                    if abs(py - uy) > 3.5:
+                        continue
+                    d2 = (px - ux) ** 2 + (pz - uz) ** 2
+                    if d2 <= 12.0 * 12.0 and (best is None or d2 < best[0]):
+                        best = (d2, ei, pi, px, py, pz)
+        if best is None:
+            continue
+        _, ei, pi, px, py, pz = best
+        e = edges[ei]
+        nu_e, nv_e = nodes[e[1]], nodes[e[2]]
+        if math.hypot(px - nu_e[1], pz - nu_e[3]) <= 3.0 or math.hypot(px - nv_e[1], pz - nv_e[3]) <= 3.0:
+            continue
+        vres = verifier.verify_corridor_voxel_path(ux, uy, uz, px, py, pz, req_max_ord=2, allow_k2_max=18)
+        if vres is None:
+            rejected_connectors_by_tier["tier0b"] += 1
+            continue
+        _, vpoly, varc = vres
+        vpoly = subdivide_steep_chords(vpoly, max_vert_step=4.0)
+        fxyz = e[11]
+        along = 0.0
+        for k_i in range(pi):
+            along += math.hypot(fxyz[(k_i + 1) * 3] - fxyz[k_i * 3], fxyz[(k_i + 1) * 3 + 2] - fxyz[k_i * 3 + 2])
+        along += math.hypot(px - fxyz[pi * 3], pz - fxyz[pi * 3 + 2])
+        pending_splits_0b[ei].append((along, pi, u, px, py, pz, 2, vpoly, varc))
+        t0b_claimed_wlk_islands.add(ru)
+        t0b_used_u.add(u)
+
+    tier0b_splits = 0
+    if pending_splits_0b:
+        new_edges_0b: list[tuple] = []
+        new_meta_0b: list[tuple[bool, str, bool, bool, bool]] = []
+        for ei, e in enumerate(edges):
+            em = edge_meta[ei]
+            if ei not in pending_splits_0b:
+                new_edges_0b.append(e)
+                new_meta_0b.append(em)
+                continue
+            sp_list = sorted(pending_splits_0b[ei], key=lambda t: (t[1], t[0]))
+            filtered_sp = []
+            for sp in sp_list:
+                if filtered_sp and abs(sp[0] - filtered_sp[-1][0]) < 3.0:
+                    continue
+                filtered_sp.append(sp)
+            fxyz = e[11]
+            npts = len(fxyz) // 3
+            cum = [0.0]
+            for k_i in range(npts - 1):
+                cum.append(cum[-1] + math.hypot(fxyz[(k_i + 1) * 3] - fxyz[k_i * 3], fxyz[(k_i + 1) * 3 + 2] - fxyz[k_i * 3 + 2]))
+
+            cur_u = e[1]
+            cur_along = 0.0
+            cur_pi = 0
+            cur_pt = [fxyz[0], fxyz[1], fxyz[2]]
+            split_ok = True
+            staged_pieces: list[tuple] = []
+            staged_nodes: list[tuple[int, float, float, float, int]] = []
+            next_nid_tmp = len(nodes)
+
+            for along, sp_pi, dead_u, px, py, pz, c_pass_0b, vpoly, varc in filtered_sp:
+                sub_pts = [cur_pt]
+                for k_i in range(cur_pi + 1, sp_pi + 1):
+                    kp = [fxyz[k_i * 3], fxyz[k_i * 3 + 1], fxyz[k_i * 3 + 2]]
+                    if math.dist(sub_pts[-1], kp) >= 0.35 and math.dist(kp, (px, py, pz)) >= 0.35:
+                        sub_pts.append(kp)
+                sub_pts.append([float(px), float(py), float(pz)])
+                sub_pts = subdivide_steep_chords(sub_pts, max_vert_step=4.0)
+                if e[5] in (0, 1) and verifier.verify_scanned_polyline(sub_pts, e[4], e[5]) != e[5]:
+                    split_ok = False
+                    break
+                w_id = next_nid_tmp
+                next_nid_tmp += 1
+                staged_nodes.append((w_id, float(px), float(py), float(pz), e[6]))
+                sub_len = max(1.0, along - cur_along)
+                staged_pieces.append(("parent_sub", cur_u, w_id, sub_len, sub_pts))
+                staged_pieces.append(("conn", dead_u, w_id, varc, vpoly, c_pass_0b))
+                cur_u = w_id
+                cur_along = along
+                cur_pi = sp_pi
+                cur_pt = [float(px), float(py), float(pz)]
+
+            if split_ok:
+                rem_pts = [cur_pt]
+                for k_i in range(cur_pi + 1, npts - 1):
+                    kp = [fxyz[k_i * 3], fxyz[k_i * 3 + 1], fxyz[k_i * 3 + 2]]
+                    if math.dist(rem_pts[-1], kp) >= 0.35:
+                        rem_pts.append(kp)
+                end_kp = [fxyz[-3], fxyz[-2], fxyz[-1]]
+                if math.dist(rem_pts[-1], end_kp) >= 0.15 or len(rem_pts) == 1:
+                    rem_pts.append(end_kp)
+                rem_pts = subdivide_steep_chords(rem_pts, max_vert_step=4.0)
+                if e[5] in (0, 1) and verifier.verify_scanned_polyline(rem_pts, e[4], e[5]) != e[5]:
+                    split_ok = False
+
+            if not split_ok:
+                rejected_connectors_by_tier["tier0b"] += len(filtered_sp)
+                new_edges_0b.append(e)
+                new_meta_0b.append(em)
+                continue
+
+            is_parent_drv = e[5] in (0, 1) and e[8] != "stairway"
+            parent_ref_seg = end_seg_all.get(e[1]) or end_seg_all.get(e[2])
+            for wn in staged_nodes:
+                nodes.append(wn)
+                deg_all.append(2)
+                deg_drv.append(2 if is_parent_drv else 0)
+                uf_all.parent.append(wn[0])
+                uf_drv.parent.append(wn[0])
+                if parent_ref_seg is not None:
+                    end_seg_all[wn[0]] = (parent_ref_seg[0], False, e[9], e[10], e[5], e[6])
+                    if is_parent_drv:
+                        end_seg_drv[wn[0]] = end_seg_all[wn[0]]
+
+            for item in staged_pieces:
+                if item[0] == "parent_sub":
+                    _, pu, pv, plen, ppts = item
+                    flat_p = [coord for pt in ppts for coord in pt]
+                    new_edges_0b.append((
+                        len(new_edges_0b), pu, pv, float(plen), e[4], e[5], e[6], e[7],
+                        e[8], e[9], e[10], flat_p
+                    ))
+                    new_meta_0b.append(em)
+                    uf_all.union(pu, pv)
+                    if is_parent_drv:
+                        uf_drv.union(pu, pv)
+                else:
+                    _, du_id, wid_c, carc, cpoly, cpass = item
+                    flat_c = [coord for pt in cpoly for coord in pt]
+                    c_arch = e[8] if cpass in (0, 1) else "pedestrian_footpath_plaza"
+                    new_edges_0b.append((
+                        len(new_edges_0b), du_id, wid_c, float(carc), e[4], cpass, e[6], False,
+                        c_arch, e[9], e[10], flat_c
+                    ))
+                    new_meta_0b.append((em[0], "STITCHED", False, False, False))
+                    uf_all.union(du_id, wid_c)
+                    deg_all[du_id] += 1
+                    deg_all[wid_c] += 1
+                    if cpass in (0, 1) and c_arch != "stairway":
+                        uf_drv.union(du_id, wid_c)
+                        adj_drv[du_id].append((wid_c, float(carc)))
+                        adj_drv[wid_c].append((du_id, float(carc)))
+                        deg_drv[du_id] += 1
+                        deg_drv[wid_c] += 1
+                    tier0b_splits += 1
+
+            rem_len = max(1.0, (cum[-1] if cum[-1] > 0 else e[3]) - cur_along)
+            flat_rem = [coord for pt in rem_pts for coord in pt]
+            new_edges_0b.append((
+                len(new_edges_0b), cur_u, e[2], float(rem_len), e[4], e[5], e[6], e[7],
+                e[8], e[9], e[10], flat_rem
+            ))
+            new_meta_0b.append(em)
+            uf_all.union(cur_u, e[2])
+            if is_parent_drv:
+                uf_drv.union(cur_u, e[2])
+        edges = [(idx_e, *row[1:]) for idx_e, row in enumerate(new_edges_0b)]
+        edge_meta = new_meta_0b
+
+    print(
+        f"[stage 4-t0b] Tier0b island T-junction splits={tier0b_splits}, "
+        f"rej={rejected_connectors_by_tier['tier0b']} in {time.perf_counter()-t0:.1f}s",
+        flush=True,
+    )
+
+    # 4a-3. Tier 4c: Major & Medium District Island Seam Reconnector (compSize >= 15, <= 125m DRV / <= 65m WLK)
+    tier4c_drv_added = 0
+    tier4c_wlk_added = 0
+    for pass_4c in range(2):
+        comp_nodes_4cd: dict[int, list[int]] = collections.defaultdict(list)
+        grid_4cd: dict[tuple[int, int], list[int]] = collections.defaultdict(list)
+        for idx, x, y, z, _ in nodes:
+            if deg_drv[idx] > 0:
+                comp_nodes_4cd[uf_drv.find(idx)].append(idx)
+                grid_4cd[(int(math.floor(x / 64.0)), int(math.floor(z / 64.0)))].append(idx)
+        islands_4cd = sorted(
+            [(len(nlist), cid, nlist) for cid, nlist in comp_nodes_4cd.items() if 15 <= len(nlist) < 10000],
+            key=lambda t: t[0],
+            reverse=True,
+        )
+        merged_this_pass = 0
+        for sz_c, cid, nlist in islands_4cd:
+            if uf_drv.find(nlist[0]) != cid:
+                continue
+            seams: list[tuple[float, int, int]] = []
+            for u in nlist:
+                if u not in end_seg_drv:
+                    continue
+                _, ux, uy, uz, _ = nodes[u]
+                gx, gz = int(math.floor(ux / 64.0)), int(math.floor(uz / 64.0))
+                for dx in (-2, -1, 0, 1, 2):
+                    for dz in (-2, -1, 0, 1, 2):
+                        for v in grid_4cd.get((gx + dx, gz + dz), ()):
+                            rv = uf_drv.find(v)
+                            if rv == cid or len(comp_nodes_4cd.get(rv, ())) <= sz_c or v not in end_seg_drv:
+                                continue
+                            _, vx, vy, vz, _ = nodes[v]
+                            d2 = math.hypot(ux - vx, uz - vz)
+                            if d2 < 1.0 or d2 > 125.0:
+                                continue
+                            dy = abs(uy - vy)
+                            if dy > 10.0 or (dy / max(d2, 1.0)) > 0.30:
+                                continue
+                            seams.append((d2, u, v))
+            seams.sort(key=lambda t: t[0])
+            picked_seams: list[tuple[float, int, int]] = []
+            for s_item in seams:
+                nu_s = nodes[s_item[1]]
+                if all(math.hypot(nu_s[1] - nodes[p[1]][1], nu_s[3] - nodes[p[1]][3]) > 20.0 for p in picked_seams):
+                    picked_seams.append(s_item)
+                    if len(picked_seams) >= 8:
+                        break
+            for d2, u, v in picked_seams:
+                if uf_drv.find(u) == uf_drv.find(v):
+                    break
+                su_info = end_seg_drv[u]
+                sv_info = end_seg_drv[v]
+                k2_lim = max(24, int(d2 * 1.45))
+                if add_verified_connector(
+                    u, v, su_info[4], sv_info[4], 1, su_info[5], segment_archetype_str(su_info[0]),
+                    su_info[2] or sv_info[2], su_info[3] or sv_info[3], "tier4c", allow_k2_max=k2_lim,
+                ):
+                    tier4c_drv_added += 1
+                    merged_this_pass += 1
+                    break
+        if merged_this_pass == 0:
+            break
+
+    # Companion Tier 4c-WALK for walk islands (15 <= compSize < 10000, <= 65m, |dy| <= 10m, grade <= 0.45)
+    comp_nodes_4cw: dict[int, list[int]] = collections.defaultdict(list)
+    grid_4cw: dict[tuple[int, int], list[int]] = collections.defaultdict(list)
+    for idx, x, y, z, _ in nodes:
+        if deg_all[idx] > 0 and idx in end_seg_all and end_seg_all[idx][4] != 3:
+            comp_nodes_4cw[uf_all.find(idx)].append(idx)
+            grid_4cw[(int(math.floor(x / 64.0)), int(math.floor(z / 64.0)))].append(idx)
+    islands_4cw = sorted(
+        [(len(nlist), cid, nlist) for cid, nlist in comp_nodes_4cw.items() if 15 <= len(nlist) < 10000],
+        key=lambda t: t[0],
+        reverse=True,
+    )
+    for sz_c, cid, nlist in islands_4cw:
+        if uf_all.find(nlist[0]) != cid:
+            continue
+        seams_w: list[tuple[float, int, int]] = []
+        for u in nlist:
+            _, ux, uy, uz, _ = nodes[u]
+            gx, gz = int(math.floor(ux / 64.0)), int(math.floor(uz / 64.0))
+            for dx in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for v in grid_4cw.get((gx + dx, gz + dz), ()):
+                        rv = uf_all.find(v)
+                        if rv == cid or len(comp_nodes_4cw.get(rv, ())) <= sz_c:
+                            continue
+                        _, vx, vy, vz, _ = nodes[v]
+                        d2 = math.hypot(ux - vx, uz - vz)
+                        if d2 < 1.0 or d2 > 65.0:
+                            continue
+                        dy = abs(uy - vy)
+                        if dy > 10.0 or (dy / max(d2, 1.0)) > 0.45:
+                            continue
+                        seams_w.append((d2, u, v))
+        seams_w.sort(key=lambda t: t[0])
+        picked_w: list[tuple[float, int, int]] = []
+        for s_item in seams_w:
+            nu_s = nodes[s_item[1]]
+            if all(math.hypot(nu_s[1] - nodes[p[1]][1], nu_s[3] - nodes[p[1]][3]) > 20.0 for p in picked_w):
+                picked_w.append(s_item)
+                if len(picked_w) >= 6:
+                    break
+        for d2, u, v in picked_w:
+            if uf_all.find(u) == uf_all.find(v):
+                break
+            su_info = end_seg_all[u]
+            sv_info = end_seg_all[v]
+            k2_lim = max(24, int(d2 * 1.45))
+            if add_verified_connector(
+                u, v, 2, 2, 2, su_info[5], "pedestrian_footpath_plaza",
+                su_info[2] or sv_info[2], su_info[3] or sv_info[3], "tier4c", allow_k2_max=k2_lim,
+            ):
+                tier4c_wlk_added += 1
+                break
+
+    tier4c_added = tier4c_drv_added + tier4c_wlk_added
+    print(
+        f"[stage 4-t4c] Tier4c district island seam reconnection: drv={tier4c_drv_added}, wlk={tier4c_wlk_added}, "
+        f"rej={rejected_connectors_by_tier['tier4c']} in {time.perf_counter()-t0:.1f}s",
+        flush=True,
+    )
+
     # 4b. Layer 3 (#239): Deterministic F1..F7 MTR station/platform/canopy/rail false-road purge + Guard N1 + orphan cleanup
-    nodes, edges, f1_f7_stats = purge_mtr_false_roads(repo_root, nodes, edges, edge_meta, tr)
+    nodes, edges, edge_meta, f1_f7_stats = purge_mtr_false_roads(repo_root, nodes, edges, edge_meta, tr)
     if hidden_segment_ids and f1_f7_stats.get("skipped"):
         used_nodes_ov: set[int] = set()
         for e in edges:
@@ -2268,6 +2924,9 @@ def compile_graph(
                 (idx_e, old_to_new_ov[e[1]], old_to_new_ov[e[2]], *e[3:])
                 for idx_e, e in enumerate(edges)
             ]
+
+    # 4c. GraphHopper PrepareRoutingSubnetworks micro-stub pruning (v6 Section 1D)
+    nodes, edges, micro_stub_stats = prune_micro_stubs(nodes, edges, edge_meta, tr)
 
     # 5. Compile all StationExits from transit_exits.json + snap to nearest CONNECTED 3D road node (#240)
     uf_final = UnionFind(len(nodes))
@@ -2522,14 +3181,22 @@ def compile_graph(
         "base_drv_downgraded_offroad": base_drv_downgraded_offroad,
         "base_drv_downgraded_ped": base_drv_downgraded_ped,
         "stitched_tier0_splits": tier0_splits,
+        "stitched_tier0b_splits": tier0b_splits,
         "stitched_tier1": tier1_added,
         "stitched_tier2": tier2_added,
         "stitched_tier3": tier3_added,
         "stitched_tier4": tier4_added,
+        "stitched_tier4b": tier4b_added,
+        "stitched_tier4b_drv": tier4b_drv_added,
+        "stitched_tier4b_wlk": tier4b_wlk_added,
+        "stitched_tier4c": tier4c_added,
+        "stitched_tier4c_drv": tier4c_drv_added,
+        "stitched_tier4c_wlk": tier4c_wlk_added,
         "rejected_broken_connectors_p01": rejected_connectors_by_tier,
         "p01_hybrid_fallback_hits": verifier.hybrid_fallback_hits,
         "p01_canopy_bridge_hits": verifier.canopy_bridge_hits,
         "f1_f7_purge": f1_f7_stats,
+        "micro_stub_prune": micro_stub_stats,
         "overrides_applied": override_stats,
         "total_edges": len(edges),
         "exits": len(exits),

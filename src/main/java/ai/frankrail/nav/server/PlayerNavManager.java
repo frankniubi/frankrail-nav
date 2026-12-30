@@ -1,6 +1,8 @@
 package ai.frankrail.nav.server;
 
+import ai.frankrail.nav.core.ExitRole;
 import ai.frankrail.nav.core.HudStyle;
+import ai.frankrail.nav.core.MlWeightsOverlay;
 import ai.frankrail.nav.core.NavGraph;
 import ai.frankrail.nav.core.NavGraphCodec;
 import ai.frankrail.nav.core.NavGuidanceSnapshot;
@@ -12,6 +14,7 @@ import ai.frankrail.nav.core.NavRouter;
 import ai.frankrail.nav.core.NavSearch;
 import ai.frankrail.nav.core.NavSession;
 import ai.frankrail.nav.core.NavStage;
+import ai.frankrail.nav.core.NavTarget;
 import ai.frankrail.nav.core.SearchCandidate;
 import ai.frankrail.nav.core.StationExit;
 import ai.frankrail.nav.core.TransitRoute;
@@ -92,6 +95,7 @@ public final class PlayerNavManager implements FallbackServerUi.MenuActions {
 		boolean previewOnly = false;
 		String destLabelZh = "";
 		double destX, destY, destZ;
+		NavTarget destTarget = null;
 		boolean hasDest = false;
 		List<NavStateCodec.WaypointInfo> waypoints = List.of();
 		double[] customStartXyz = null;
@@ -185,6 +189,31 @@ public final class PlayerNavManager implements FallbackServerUi.MenuActions {
 					loaded = loaded.withLiveTransitRoutes(liveRoutes);
 					liveRoutesCount = liveRoutes.size();
 				}
+			}
+		}
+		// Optional config override for Layer 2 exit_semantics.json and Layer 3 ml_learned_weights.json
+		Path semanticsOverride = configDir.resolve("exit_semantics.json");
+		if (Files.isRegularFile(semanticsOverride)) {
+			try {
+				String semJson = Files.readString(semanticsOverride);
+				ExitRole.ExitSemantics sem = ExitRole.ExitSemantics.parseJson(semJson);
+				if (sem.explicitEntryCount() > 0) {
+					loaded = loaded.withExitSemantics(sem);
+				}
+			} catch (Exception e) {
+				LOGGER.warn("Failed loading override exit_semantics.json: {}", e.getMessage());
+			}
+		}
+		Path mlOverride = configDir.resolve("ml_learned_weights.json");
+		if (Files.isRegularFile(mlOverride)) {
+			try {
+				String mlJson = Files.readString(mlOverride);
+				MlWeightsOverlay ml = MlWeightsOverlay.parseJson(mlJson, "");
+				if (!ml.isEmpty()) {
+					loaded = loaded.withMlWeights(ml);
+				}
+			} catch (Exception e) {
+				LOGGER.warn("Failed loading override ml_learned_weights.json: {}", e.getMessage());
 			}
 		}
 		this.graph = loaded;
@@ -394,17 +423,25 @@ public final class PlayerNavManager implements FallbackServerUi.MenuActions {
 			}
 		}
 
+		boolean clientHasPlatformSignHud = fallbackUi.isClientHudEnabled(player.getUuid())
+				&& snap.platformGuidance() != null
+				&& (snap.platformGuidance().insideStation()
+				|| snap.platformGuidance().isTransfer()
+				|| snap.stage() == NavStage.WAITING_PLATFORM);
+		double[] beaconXyz = clientHasPlatformSignHud ? null : snap.portalBeaconXyz();
+		String beaconLabel = clientHasPlatformSignHud ? "" : snap.portalBeaconLabelZh();
+
 		var specs = Packet3dGuideSender.buildDisplaySpecs(
 				snap.active(),
 				snap.paused(),
-				hideChevrons,
+				hideChevrons || clientHasPlatformSignHud,
 				minimal,
 				maxChevrons,
 				normalizedChevrons,
 				turnXyz,
 				turnLabel,
-				snap.portalBeaconXyz(),
-				snap.portalBeaconLabelZh(),
+				beaconXyz,
+				beaconLabel,
 				snap.lineColorRgb()
 		);
 		guideSender.sendGuides(player, specs);
@@ -451,7 +488,7 @@ public final class PlayerNavManager implements FallbackServerUi.MenuActions {
 			return;
 		}
 		SearchCandidate best = hits.get(0);
-		startNavigationToCoords(server, player, best.x(), best.y(), best.z(), best.titleZh(), 0, false);
+		startNavigationToTarget(server, player, NavTarget.fromSearchCandidate(best, false), 0, false);
 	}
 
 	public void startNavigationToCoords(
@@ -464,10 +501,24 @@ public final class PlayerNavManager implements FallbackServerUi.MenuActions {
 			int preferredRouteIndex,
 			boolean previewOnly
 	) {
+		startNavigationToTarget(server, player,
+				NavTarget.ofPoint(gx, gy, gz, false, false, destLabel), preferredRouteIndex, previewOnly);
+	}
+
+	public void startNavigationToTarget(
+			MinecraftServer server,
+			ServerPlayerEntity player,
+			NavTarget rawTarget,
+			int preferredRouteIndex,
+			boolean previewOnly
+	) {
 		PlayerSessionState st = states.computeIfAbsent(player.getUuid(), ignored -> new PlayerSessionState());
-		String label = (destLabel == null || destLabel.isBlank())
+		NavTarget target = rawTarget == null
+				? NavTarget.ofPoint(0, 64, 0, false, false, "目的地") : rawTarget;
+		double gx = target.x(), gy = target.y(), gz = target.z();
+		String label = (target.labelZh() == null || target.labelZh().isBlank())
 				? String.format(Locale.ROOT, "(%.0f, %.0f)", gx, gz)
-				: destLabel.trim();
+				: target.labelZh().trim();
 		double sx = st.customStartXyz != null ? st.customStartXyz[0] : player.getX();
 		double sy = st.customStartXyz != null ? st.customStartXyz[1] : player.getY();
 		double sz = st.customStartXyz != null ? st.customStartXyz[2] : player.getZ();
@@ -476,12 +527,13 @@ public final class PlayerNavManager implements FallbackServerUi.MenuActions {
 		st.destY = gy;
 		st.destZ = gz;
 		st.destLabelZh = label;
+		st.destTarget = target;
 		st.hasDest = true;
 		st.waypoints = List.of(
 				new NavStateCodec.WaypointInfo(sx, sy, sz, NavStateCodec.WaypointInfo.KIND_START, "起点"),
 				new NavStateCodec.WaypointInfo(gx, gy, gz, NavStateCodec.WaypointInfo.KIND_DEST, label)
 		);
-		scheduleAsyncPlan(server, player, st, sx, sy, sz, gx, gy, gz, label, preferredRouteIndex, previewOnly, false);
+		scheduleAsyncPlan(server, player, st, sx, sy, sz, target, preferredRouteIndex, previewOnly, false);
 	}
 
 	private void scheduleAsyncPlan(
@@ -495,6 +547,22 @@ public final class PlayerNavManager implements FallbackServerUi.MenuActions {
 			boolean previewOnly,
 			boolean isReroute
 	) {
+		NavTarget target = st.destTarget != null
+				? st.destTarget
+				: NavTarget.ofPoint(gx, gy, gz, false, false, destLabel);
+		scheduleAsyncPlan(server, player, st, sx, sy, sz, target, preferredIdx, previewOnly, isReroute);
+	}
+
+	private void scheduleAsyncPlan(
+			MinecraftServer server,
+			ServerPlayerEntity player,
+			PlayerSessionState st,
+			double sx, double sy, double sz,
+			NavTarget target,
+			int preferredIdx,
+			boolean previewOnly,
+			boolean isReroute
+	) {
 		ExecutorService pool = this.routingPool;
 		if (pool == null || pool.isShutdown()) {
 			return;
@@ -503,11 +571,12 @@ public final class PlayerNavManager implements FallbackServerUi.MenuActions {
 		NavGraph graphSnap = this.graph;
 		NavPreferences prefsSnap = st.prefs;
 		UUID playerId = player.getUuid();
+		String destLabel = target.labelZh();
 
 		pool.execute(() -> {
 			NavPlanResult result;
 			try {
-				result = NavRouter.plan(graphSnap, sx, sy, sz, gx, gy, gz, destLabel, prefsSnap);
+				result = NavRouter.plan(graphSnap, sx, sy, sz, false, target, prefsSnap);
 			} catch (Throwable t) {
 				LOGGER.warn("Async route planning failed for {}: {}", playerId, t.getMessage());
 				result = NavPlanResult.failure("路线规划暂时不可用，请稍后重试。");
@@ -549,7 +618,7 @@ public final class PlayerNavManager implements FallbackServerUi.MenuActions {
 		st.arrivalClearAtMs = 0L;
 
 		if (st.session == null || !isReroute) {
-			st.session = new NavSession(routes, idx, st.prefs, st.hudStyle, destLabel);
+			st.session = new NavSession(routes, idx, st.prefs, st.hudStyle, destLabel, this.graph);
 		} else {
 			st.session.replaceRoutes(routes);
 			st.session.selectRoute(idx);

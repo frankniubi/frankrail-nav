@@ -14,6 +14,7 @@ import ai.frankrail.nav.core.NavRoute;
 import ai.frankrail.nav.core.NavRouter;
 import ai.frankrail.nav.core.NavSession;
 import ai.frankrail.nav.core.NavStage;
+import ai.frankrail.nav.core.NavTarget;
 import ai.frankrail.nav.core.NavTextFormatter;
 import ai.frankrail.nav.core.NavTurnSimplifier;
 import ai.frankrail.nav.core.PlatformGuidanceInfo;
@@ -168,6 +169,7 @@ public final class ClientNavState implements StripMapPrefs {
     private double[] destXyz;
     private boolean destUnknownY;
     private boolean destIsStationExit;
+    private NavTarget destTarget;
     private List<NavRoute> candidates = List.of();
     private int activeRouteIndex = 0;
     private NavSession localSession;
@@ -461,7 +463,8 @@ public final class ClientNavState implements StripMapPrefs {
     }
 
     public synchronized NavStage currentStage() {
-        boolean serverAuthoritativeTransit = (System.currentTimeMillis() - lastServerStateMs < 4000L)
+        boolean serverAuthoritativeTransit = !localTripAuthoritative
+                && (System.currentTimeMillis() - lastServerStateMs < 4000L)
                 && (serverStage == NavStage.ENTERING_STATION
                 || serverStage == NavStage.WAITING_PLATFORM
                 || serverStage == NavStage.ON_BOARD);
@@ -472,6 +475,13 @@ public final class ClientNavState implements StripMapPrefs {
             return localSnapshot.stage();
         }
         return serverStage;
+    }
+
+    public synchronized PlatformGuidanceInfo currentPlatformGuidance() {
+        if (localSession != null && localSnapshot != null && localSnapshot.active()) {
+            return localSnapshot.platformGuidance();
+        }
+        return null;
     }
 
     /**
@@ -1074,8 +1084,11 @@ public final class ClientNavState implements StripMapPrefs {
                 showToast(Text.translatable("hud.frankrail_nav.locked_station_reroute", stFmt).getString(), 0xFF38BDF8);
                 playUiCue(mc, 1.05f, 0.35f);
             } else if (triggerLocalFullReplan && replanDestSnap != null) {
-                planAndStartLocallyAsync(replanDestSnap[0], replanDestSnap[1], replanDestSnap[2],
-                        replanDestUnknownY, this.destIsStationExit, replanDestLabel, 0, replanPrefsSnap, replanSeq, true);
+                NavTarget replanTarget = this.destTarget != null
+                        ? this.destTarget
+                        : NavTarget.ofPoint(replanDestSnap[0], replanDestSnap[1], replanDestSnap[2],
+                                replanDestUnknownY, this.destIsStationExit, replanDestLabel);
+                planAndStartLocallyAsync(replanTarget, 0, replanPrefsSnap, replanSeq, true);
             } else if (showOffRouteNotice) {
                 showToast(Text.translatable("hud.frankrail_nav.off_route").getString(), 0xFFF59E0B);
             }
@@ -1222,16 +1235,28 @@ public final class ClientNavState implements StripMapPrefs {
     public void startNavigation(double destX, double destY, double destZ, String destLabel,
                                 List<NavRoute> plannedRoutes, int chosenIndex, boolean goalUnknownY,
                                 boolean goalIsStationExit) {
+        startNavigation(NavTarget.ofPoint(destX, destY, destZ, goalUnknownY, goalIsStationExit, destLabel),
+                plannedRoutes, chosenIndex);
+    }
+
+    public void startNavigation(NavTarget rawTarget, List<NavRoute> plannedRoutes, int chosenIndex) {
         MinecraftClient mc = MinecraftClient.getInstance();
-        String safeLabel = (destLabel == null || destLabel.isBlank())
+        NavTarget target = rawTarget == null
+                ? NavTarget.ofPoint(0, 64, 0, false, false, "目的地") : rawTarget;
+        double destX = target.x();
+        double destY = target.y();
+        double destZ = target.z();
+        boolean goalUnknownY = target.unknownY();
+        boolean goalIsStationExit = target.isStationExit() || target.kind() == NavTarget.Kind.STATION;
+        String safeLabel = (target.labelZh() == null || target.labelZh().isBlank())
                 ? String.format(Locale.ROOT, "(%.0f, %.0f)", destX, destZ)
-                : destLabel.trim();
+                : target.labelZh().trim();
 
         favoritesStore.recordRecent(new NavFavoritesStore.SavedPlace(
                 "dest:" + Math.round(destX) + "," + Math.round(destZ),
                 safeLabel,
                 String.format(Locale.ROOT, "X %.0f, Z %.0f", destX, destZ),
-                destX, destY, destZ, 0L, "", System.currentTimeMillis()
+                destX, destY, destZ, target.stationId(), target.exitCode(), System.currentTimeMillis()
         ));
 
         int clampedIdx = plannedRoutes == null || plannedRoutes.isEmpty()
@@ -1263,6 +1288,7 @@ public final class ClientNavState implements StripMapPrefs {
             this.localTripAuthoritative = clientOwned;
             this.destUnknownY = goalUnknownY;
             this.destIsStationExit = goalIsStationExit;
+            this.destTarget = target;
             this.lastLocalRerouteMs = 0L;
             this.lastNotifiedMissedCount = 0;
             this.lastNotifiedNoService = false;
@@ -1294,7 +1320,7 @@ public final class ClientNavState implements StripMapPrefs {
             playUiCue(mc, 1.25f, 0.45f);
             showToast(Text.translatable("message.frankrail_nav.nav_started", safeLabel).getString(), 0xFF10B981);
         } else {
-            planAndStartLocallyAsync(destX, destY, destZ, goalUnknownY, goalIsStationExit, safeLabel, clampedIdx, prefsSnap, reqSeq, false);
+            planAndStartLocallyAsync(target, clampedIdx, prefsSnap, reqSeq, false);
         }
     }
 
@@ -1345,15 +1371,15 @@ public final class ClientNavState implements StripMapPrefs {
         return null;
     }
 
-    private void planAndStartLocallyAsync(double dx, double dy, double dz, boolean goalUnknownY,
-                                          boolean goalIsStationExit,
-                                          String destLabel, int chosenIndex, NavPreferences prefsCopy,
+    private void planAndStartLocallyAsync(NavTarget target, int chosenIndex, NavPreferences prefsCopy,
                                           long reqSeq, boolean isReroute) {
         NavGraph g = this.graph;
         MinecraftClient mc = MinecraftClient.getInstance();
-        if (g == null || mc == null || mc.player == null) {
+        if (g == null || mc == null || mc.player == null || target == null) {
             return;
         }
+        double dx = target.x(), dy = target.y(), dz = target.z();
+        String destLabel = target.labelZh();
         double sx, sy, sz;
         boolean startUnknownY;
         synchronized (this) {
@@ -1371,8 +1397,7 @@ public final class ClientNavState implements StripMapPrefs {
         }
         localPlanExecutor.execute(() -> {
             try {
-                NavPlanResult res = NavRouter.plan(g, sx, sy, sz, startUnknownY,
-                        dx, dy, dz, goalUnknownY, goalIsStationExit, destLabel, prefsCopy);
+                NavPlanResult res = NavRouter.plan(g, sx, sy, sz, startUnknownY, target, prefsCopy);
                 mc.execute(() -> {
                     if (startRequestSeq.get() != reqSeq) {
                         return;
@@ -2138,8 +2163,16 @@ public final class ClientNavState implements StripMapPrefs {
             if (rawStr == null || rawStr.isEmpty()) {
                 continue;
             }
-            // P0-1: Remove wrong-way chevrons & turn billboards completely; KEEP portal/dest beacons!
-            if (NavTextFormatter.shouldRemoveVirtual3dEntity(rawStr)) {
+            // P0-1: Remove wrong-way chevrons & turn billboards completely; KEEP portal/dest beacons,
+            // except suppress duplicate server platform beacons while client Opus 5.6 PlatformSignHud owns them!
+            boolean clientOwnsPlatformBeacon = isActive() && !isPaused()
+                    && (currentStage() == NavStage.ENTERING_STATION || currentStage() == NavStage.WAITING_PLATFORM)
+                    && currentPlatformGuidance() != null
+                    && (currentPlatformGuidance().insideStation()
+                    || currentPlatformGuidance().isTransfer()
+                    || currentStage() == NavStage.WAITING_PLATFORM);
+            if (NavTextFormatter.shouldRemoveVirtual3dEntity(rawStr)
+                    || (clientOwnsPlatformBeacon && (rawStr.startsWith("候车站台") || rawStr.startsWith("Platform ·") || rawStr.startsWith("▼")))) {
                 mc.world.removeEntity(entityId, Entity.RemovalReason.DISCARDED);
                 continue;
             }

@@ -90,15 +90,32 @@ public final class NavRouter {
             String destLabelZh,
             NavPreferences prefs
     ) {
+        NavTarget target = NavTarget.ofPoint(gx, gy, gz, goalUnknownY, goalIsStationExit, destLabelZh);
+        return plan(graph, sx, sy, sz, startUnknownY, target, prefs);
+    }
+
+    /**
+     * Plans Top-3 routes to a structured {@link NavTarget} ({@code POINT}, {@code STATION}, or
+     * {@code ROAD_CORRIDOR}) using OTP2 {@code StationArea} in-station boarding, GraphHopper
+     * subnetwork-safe street linking, Valhalla multi-segment road corridor matching, and
+     * round-based {@code McRAPTOR}.
+     */
+    public static NavPlanResult plan(
+            NavGraph graph,
+            double sx, double sy, double sz, boolean startUnknownY,
+            NavTarget rawTarget,
+            NavPreferences prefs
+    ) {
         if (graph == null) {
             return NavPlanResult.failure("导航路网尚未加载完成，请稍后再试");
         }
         NavPreferences p = prefs == null ? NavPreferences.defaults() : prefs;
-        String destName = (destLabelZh == null || destLabelZh.isBlank()) ? "目的地" : destLabelZh.trim();
+        NavTarget target = rawTarget == null ? NavTarget.ofPoint(0, 64, 0, false, false, "目的地") : rawTarget;
+        String destName = target.labelZh();
 
         // P0.2: Resolve unknown-Y map click coordinates to the actual usable road layer by XZ
         double effSx = sx, effSy = sy, effSz = sz;
-        double effGx = gx, effGy = gy, effGz = gz;
+        double effGx = target.x(), effGy = target.y(), effGz = target.z();
         if (startUnknownY) {
             NearestEdgeHit sh = graph.findNearestEdge(sx, sy, sz, p.profile(), MAX_ROAD_SNAP_M, true);
             if (sh != null && !sh.edge().hasBrokenGeometry(p.profile() == TravelProfile.DRIVE_ONLY)) {
@@ -112,19 +129,25 @@ public final class NavRouter {
                 }
             }
         }
-        if (goalUnknownY) {
-            NearestEdgeHit gh = graph.findNearestEdge(gx, gy, gz, p.profile(), MAX_ROAD_SNAP_M, true);
+        if (target.unknownY()) {
+            NearestEdgeHit gh = graph.findNearestEdge(effGx, effGy, effGz, p.profile(), MAX_ROAD_SNAP_M, true);
             if (gh != null && !gh.edge().hasBrokenGeometry(p.profile() == TravelProfile.DRIVE_ONLY)) {
                 effGx = gh.projX();
                 effGy = gh.projY();
                 effGz = gh.projZ();
             } else {
-                List<StationExit> near = graph.findExitsNear(gx, gy, gz, MAX_ROAD_SNAP_M);
+                List<StationExit> near = graph.findExitsNear(effGx, effGy, effGz, MAX_ROAD_SNAP_M);
                 if (!near.isEmpty()) {
                     effGy = near.get(0).y();
                 }
             }
         }
+
+        NavTarget effTarget = new NavTarget(
+                target.kind(), effGx, effGy, effGz,
+                target.unknownY(), target.isStationExit(),
+                target.stationId(), target.exitCode(), target.roadNameZh(), destName
+        );
 
         double direct3d = dist3d(effSx, effSy, effSz, effGx, effGy, effGz);
         if (direct3d < 10.0) {
@@ -143,19 +166,20 @@ public final class NavRouter {
         }
 
         List<CandidateHolder> candidates = new ArrayList<>();
+        PlanDiagnostics diag = new PlanDiagnostics();
 
         if (p.profile() == TravelProfile.DRIVE_ONLY) {
-            planDriveOnlyCandidates(graph, effSx, effSy, effSz, startUnknownY, effGx, effGy, effGz, goalUnknownY, goalIsStationExit, destName, p, candidates);
+            planDriveOnlyCandidates(graph, effSx, effSy, effSz, startUnknownY, effTarget, p, candidates);
         } else if (p.profile() == TravelProfile.WALK_ONLY) {
-            planWalkOnlyCandidates(graph, effSx, effSy, effSz, startUnknownY, effGx, effGy, effGz, goalUnknownY, goalIsStationExit, destName, p, candidates);
+            planWalkOnlyCandidates(graph, effSx, effSy, effSz, startUnknownY, effTarget, p, candidates);
         } else if (p.profile() == TravelProfile.WALK_PLUS_TRANSIT) {
-            planTransitProfileCandidates(graph, effSx, effSy, effSz, startUnknownY, effGx, effGy, effGz, goalUnknownY, goalIsStationExit, destName, p, true, candidates);
+            planTransitProfileCandidates(graph, effSx, effSy, effSz, startUnknownY, effTarget, p, true, candidates, diag);
         } else {
-            planTransitProfileCandidates(graph, effSx, effSy, effSz, startUnknownY, effGx, effGy, effGz, goalUnknownY, goalIsStationExit, destName, p, false, candidates);
+            planTransitProfileCandidates(graph, effSx, effSy, effSz, startUnknownY, effTarget, p, false, candidates, diag);
         }
 
         if (candidates.isEmpty()) {
-            return NavPlanResult.failure(explainFailure(graph, effSx, effSy, effSz, effGx, effGy, effGz, p));
+            return NavPlanResult.failure(explainFailure(graph, effSx, effSy, effSz, startUnknownY, effTarget, p, diag));
         }
 
         // Convert to final Top-3 labeled NavRoutes
@@ -216,7 +240,7 @@ public final class NavRouter {
                     targetExit.displayLabelZh(), driveAccess);
             String rn = primaryRoadName(accRoad.spans);
             String detail = rn.isEmpty()
-                    ? ("前往 " + targetExit.displayLabelZh())
+                    ? ((driveAccess ? "沿地面道路前往 " : "沿步行通道前往 ") + targetExit.displayLabelZh())
                     : ("经 " + rn + " 前往 " + targetExit.displayLabelZh());
             return new NavLeg(
                     driveAccess ? NavLeg.LegKind.DRIVE : NavLeg.LegKind.WALK,
@@ -256,6 +280,19 @@ public final class NavRouter {
         return null;
     }
 
+    /** Package-private road transfer helper for {@link RaptorTransitRouter}. */
+    static RoadPlan planWalkRoadForTransfer(
+            NavGraph graph, StationExit fromEx, StationExit toEx, NavPreferences prefs
+    ) {
+        if (graph == null || fromEx == null || toEx == null) {
+            return null;
+        }
+        return planRoadAStar(graph,
+                fromEx.x(), fromEx.y(), fromEx.z(), false,
+                NavTarget.ofPoint(toEx.x(), toEx.y(), toEx.z(), false, true, toEx.displayLabelZh()),
+                false, prefs, null, false, false);
+    }
+
     // =========================================================================
     // Profile Orchestrators (Top-3 distinct candidates)
     // =========================================================================
@@ -263,15 +300,14 @@ public final class NavRouter {
     private static void planDriveOnlyCandidates(
             NavGraph graph,
             double sx, double sy, double sz, boolean startUnknownY,
-            double gx, double gy, double gz, boolean goalUnknownY,
-            boolean goalIsStationExit,
-            String destName,
+            NavTarget target,
             NavPreferences prefs,
             List<CandidateHolder> out
     ) {
+        String destName = target.labelZh();
         // Unified soft-penalty A*: step-free DRIVABLE_STANDARD wins whenever a reasonable step-free path exists,
         // while DRIVABLE_OFFROAD gets a calibrated 2.2x penalty (1.1x with off-road wheels) in a single fast pass.
-        RoadPlan primary = planRoadAStar(graph, sx, sy, sz, startUnknownY, gx, gy, gz, goalUnknownY, goalIsStationExit,
+        RoadPlan primary = planRoadAStar(graph, sx, sy, sz, startUnknownY, target,
                 true, prefs, null, false, false);
         if (primary == null) {
             return;
@@ -287,7 +323,7 @@ public final class NavRouter {
         // Candidate 2: Middle-corridor detour toll (2.6x)
         Set<Integer> middleEdges = middleEdgeSlice(primary.edgeIndices);
         if (!middleEdges.isEmpty()) {
-            RoadPlan alt = planRoadAStar(graph, sx, sy, sz, startUnknownY, gx, gy, gz, goalUnknownY, goalIsStationExit,
+            RoadPlan alt = planRoadAStar(graph, sx, sy, sz, startUnknownY, target,
                     true, prefs, middleEdges, false, false);
             if (alt != null && alt.durationSec <= primary.durationSec * 2.4) {
                 NavRoute r2 = roadPlanToRoute(graph, "备选 · 绕行路线", alt, true, destName);
@@ -298,7 +334,7 @@ public final class NavRouter {
         }
 
         // Candidate 3: Wide-arterial / highway preference OR second detour
-        RoadPlan arterial = planRoadAStar(graph, sx, sy, sz, startUnknownY, gx, gy, gz, goalUnknownY, goalIsStationExit,
+        RoadPlan arterial = planRoadAStar(graph, sx, sy, sz, startUnknownY, target,
                 true, prefs, null, true, false);
         if (arterial != null && arterial.durationSec <= primary.durationSec * 2.2) {
             NavRoute r3 = roadPlanToRoute(graph, "备选 · 主干道优先", arterial, true, destName);
@@ -311,13 +347,12 @@ public final class NavRouter {
     private static void planWalkOnlyCandidates(
             NavGraph graph,
             double sx, double sy, double sz, boolean startUnknownY,
-            double gx, double gy, double gz, boolean goalUnknownY,
-            boolean goalIsStationExit,
-            String destName,
+            NavTarget target,
             NavPreferences prefs,
             List<CandidateHolder> out
     ) {
-        RoadPlan primary = planRoadAStar(graph, sx, sy, sz, startUnknownY, gx, gy, gz, goalUnknownY, goalIsStationExit,
+        String destName = target.labelZh();
+        RoadPlan primary = planRoadAStar(graph, sx, sy, sz, startUnknownY, target,
                 false, prefs, null, false, false);
         if (primary == null) {
             return;
@@ -330,7 +365,7 @@ public final class NavRouter {
 
         Set<Integer> middleEdges = middleEdgeSlice(primary.edgeIndices);
         if (!middleEdges.isEmpty()) {
-            RoadPlan alt = planRoadAStar(graph, sx, sy, sz, startUnknownY, gx, gy, gz, goalUnknownY, goalIsStationExit,
+            RoadPlan alt = planRoadAStar(graph, sx, sy, sz, startUnknownY, target,
                     false, prefs, middleEdges, false, false);
             if (alt != null && alt.durationSec <= primary.durationSec * 2.0) {
                 NavRoute r2 = roadPlanToRoute(graph, "备选 · 漫步路线", alt, false, destName);
@@ -344,20 +379,20 @@ public final class NavRouter {
     private static void planTransitProfileCandidates(
             NavGraph graph,
             double sx, double sy, double sz, boolean startUnknownY,
-            double gx, double gy, double gz, boolean goalUnknownY,
-            boolean goalIsStationExit,
-            String destName,
+            NavTarget target,
             NavPreferences prefs,
             boolean leastWalking,
-            List<CandidateHolder> out
+            List<CandidateHolder> out,
+            PlanDiagnostics diag
     ) {
+        String destName = target.labelZh();
         RoadPlan groundDrive = null;
         if (!leastWalking) {
-            groundDrive = planRoadAStar(graph, sx, sy, sz, startUnknownY, gx, gy, gz, goalUnknownY, goalIsStationExit,
+            groundDrive = planRoadAStar(graph, sx, sy, sz, startUnknownY, target,
                     true, prefs, null, false, false);
         }
-        RoadPlan groundWalk = (leastWalking || groundDrive == null || dist3d(sx, sy, sz, gx, gy, gz) < 550.0)
-                ? planRoadAStar(graph, sx, sy, sz, startUnknownY, gx, gy, gz, goalUnknownY, goalIsStationExit,
+        RoadPlan groundWalk = (leastWalking || groundDrive == null || dist3d(sx, sy, sz, target.x(), target.y(), target.z()) < 550.0)
+                ? planRoadAStar(graph, sx, sy, sz, startUnknownY, target,
                         false, prefs, null, false, false)
                 : null;
 
@@ -378,25 +413,28 @@ public final class NavRouter {
             }
         }
 
-        // Plan multi-modal transit candidates if at least one transit mode is allowed
-        List<TransitCandidate> transitPlans = new ArrayList<>();
+        // Plan multi-modal transit candidates via Round-Based McRAPTOR + OTP2 StationArea + Multi-Target Access/Egress
+        List<RaptorTransitRouter.TransitCandidate> transitPlans = new ArrayList<>();
         if (prefs.allowsAnyTransitMode()) {
-            collectTransitCandidates(graph, sx, sy, sz, startUnknownY, gx, gy, gz, goalUnknownY, goalIsStationExit,
-                    destName, prefs, leastWalking, transitPlans);
-            // Guarantee DRIVE_PLUS_TRANSIT never fails when a walk-to-nearest-station transit route exists
-            if (!leastWalking && transitPlans.isEmpty()) {
-                collectTransitCandidates(graph, sx, sy, sz, startUnknownY, gx, gy, gz, goalUnknownY, goalIsStationExit,
-                        destName, prefs, true, transitPlans);
-            }
+            RaptorTransitRouter.RaptorResult raptorRes = RaptorTransitRouter.plan(
+                    graph, sx, sy, sz, startUnknownY, target, prefs, leastWalking);
+            diag.originInStation = raptorRes.originInStation();
+            diag.originSnappedRoad = raptorRes.originSnappedRoad();
+            diag.originReachableStations = raptorRes.originReachableStations();
+            diag.goalDirectStation = raptorRes.goalDirectStation();
+            diag.goalSnappedRoad = raptorRes.goalSnappedRoad();
+            diag.goalReachableStations = raptorRes.goalReachableStations();
+            transitPlans.addAll(raptorRes.candidates());
+
             if (!transitPlans.isEmpty()) {
                 // Rank materialized transit plans by realized objective (least-walking penalizes walk_dist*8 + 60s/transfer)
-                transitPlans.sort(Comparator.comparingDouble(tc -> rankScore(tc.route, leastWalking)));
+                transitPlans.sort(Comparator.comparingDouble(tc -> rankScore(tc.route(), leastWalking)));
                 for (int ti = 0; ti < transitPlans.size(); ti++) {
-                    TransitCandidate tc = transitPlans.get(ti);
+                    RaptorTransitRouter.TransitCandidate tc = transitPlans.get(ti);
                     String lbl = (ti == 0)
                             ? (leastWalking ? "推荐 · 最少步行" : "推荐 · 最快到达")
-                            : (tc.route.transferCount() == 0 ? "备选 · 直达线路" : "备选 · 换乘方案");
-                    transitPlans.set(ti, new TransitCandidate(lbl, tc.route, tc.routeIds));
+                            : (tc.route().transferCount() == 0 ? "备选 · 直达线路" : "备选 · 换乘方案");
+                    transitPlans.set(ti, new RaptorTransitRouter.TransitCandidate(lbl, tc.route(), tc.routeIds()));
                 }
             }
         }
@@ -408,26 +446,26 @@ public final class NavRouter {
         } else if (transitPlans.isEmpty()) {
             groundWinsFirst = true;
         } else if (leastWalking) {
-            groundWinsFirst = rankScore(groundRoute, true) < rankScore(transitPlans.get(0).route, true);
+            groundWinsFirst = rankScore(groundRoute, true) < rankScore(transitPlans.get(0).route(), true);
         } else {
-            NavRoute bestT = transitPlans.get(0).route;
+            NavRoute bestT = transitPlans.get(0).route();
             groundWinsFirst = (groundRoute.totalDistanceM() < 650.0 && groundRoute.totalDurationSec() < bestT.totalDurationSec() * 0.85)
                     || (groundRoute.totalDurationSec() < bestT.totalDurationSec() * 0.72);
         }
 
         if (groundWinsFirst) {
             out.add(new CandidateHolder("推荐 · " + groundLabel, groundRoute, Set.of()));
-            for (TransitCandidate tc : transitPlans) {
+            for (RaptorTransitRouter.TransitCandidate tc : transitPlans) {
                 if (out.size() >= 3) break;
-                if (!isDuplicateRoute(tc.route, out)) {
-                    String lbl = tc.label.startsWith("推荐") ? "备选 · 公共交通" : tc.label;
-                    out.add(new CandidateHolder(lbl, tc.route, tc.routeIds));
+                if (!isDuplicateRoute(tc.route(), out)) {
+                    String lbl = tc.label().startsWith("推荐") ? "备选 · 公共交通" : tc.label();
+                    out.add(new CandidateHolder(lbl, tc.route(), tc.routeIds()));
                 }
             }
             if (out.size() < 3 && groundDrive != null) {
                 Set<Integer> mid = middleEdgeSlice(groundDrive.edgeIndices);
                 if (!mid.isEmpty()) {
-                    RoadPlan det = planRoadAStar(graph, sx, sy, sz, startUnknownY, gx, gy, gz, goalUnknownY, goalIsStationExit,
+                    RoadPlan det = planRoadAStar(graph, sx, sy, sz, startUnknownY, target,
                             true, prefs, mid, false, false);
                     if (det != null && det.durationSec <= groundDrive.durationSec * 2.2) {
                         NavRoute rDet = roadPlanToRoute(graph, "备选 · 地面绕行", det, true, destName);
@@ -440,142 +478,19 @@ public final class NavRouter {
         } else {
             int maxTransitSlots = groundRoute != null ? 2 : 3;
             for (int i = 0; i < transitPlans.size() && out.size() < maxTransitSlots; i++) {
-                TransitCandidate tc = transitPlans.get(i);
-                if (!isDuplicateRoute(tc.route, out)) {
-                    String lbl = (i == 0) ? (leastWalking ? "推荐 · 最少步行" : "推荐 · 最快到达") : tc.label;
-                    out.add(new CandidateHolder(lbl, tc.route, tc.routeIds));
+                RaptorTransitRouter.TransitCandidate tc = transitPlans.get(i);
+                if (!isDuplicateRoute(tc.route(), out)) {
+                    String lbl = (i == 0) ? (leastWalking ? "推荐 · 最少步行" : "推荐 · 最快到达") : tc.label();
+                    out.add(new CandidateHolder(lbl, tc.route(), tc.routeIds()));
                 }
             }
             if (groundRoute != null && out.size() < 3 && !isDuplicateRoute(groundRoute, out)) {
                 out.add(new CandidateHolder(groundLabel, groundRoute, Set.of()));
             }
             for (int i = maxTransitSlots; i < transitPlans.size() && out.size() < 3; i++) {
-                TransitCandidate tc = transitPlans.get(i);
-                if (!isDuplicateRoute(tc.route, out)) {
-                    out.add(new CandidateHolder(tc.label, tc.route, tc.routeIds));
-                }
-            }
-        }
-    }
-
-    private static void collectTransitCandidates(
-            NavGraph graph,
-            double sx, double sy, double sz, boolean startUnknownY,
-            double gx, double gy, double gz, boolean goalUnknownY,
-            boolean goalIsStationExit,
-            String destName,
-            NavPreferences prefs,
-            boolean leastWalking,
-            List<TransitCandidate> transitPlans
-    ) {
-        TransitContext ctx = prepareTransitContext(graph, sx, sy, sz, startUnknownY,
-                gx, gy, gz, goalUnknownY, goalIsStationExit, prefs, leastWalking);
-        if (ctx == null) {
-            return;
-        }
-        double baseTransferPen = leastWalking
-                ? (prefs.fewerTransfers() ? 240.0 : LEAST_WALK_TRANSFER_PENALTY_SEC)
-                : (prefs.fewerTransfers() ? 320.0 : 55.0);
-
-        // P0.2/P0.3: Retry if an optimistic transit plan fails road-access/egress/transfer geometry gates,
-        // excluding the failing exit or unmapped transfer edge so valid verified transit corridors win!
-        Set<Long> penalizedForPass1 = new HashSet<>();
-        Set<Long> blockedOriginStations = new HashSet<>();
-        Set<Long> blockedDestStations = new HashSet<>();
-        Set<StationTransferKey> blockedTransfers = new HashSet<>();
-        TransitPlan tp1 = null;
-        for (int attempt = 0; attempt < 24; attempt++) {
-            TransitPlan candTp = runTransitDijkstra(ctx, baseTransferPen, penalizedForPass1, 4.0,
-                    blockedOriginStations, blockedDestStations, blockedTransfers);
-            if (candTp == null) {
-                break;
-            }
-            String lbl1 = leastWalking ? "推荐 · 最少步行" : "推荐 · 最快到达";
-            MaterializeOutcome mat = materializeTransitRouteDetailed(graph, ctx, candTp, lbl1, destName, prefs);
-            if (mat.route != null && passesHardGeometryGate(mat.route)) {
-                tp1 = candTp;
-                transitPlans.add(new TransitCandidate(lbl1, mat.route, candTp.usedRouteIds));
-                break;
-            }
-            if (mat.failedOriginStation != 0L) {
-                blockedOriginStations.add(mat.failedOriginStation);
-            } else if (mat.failedDestStation != 0L) {
-                blockedDestStations.add(mat.failedDestStation);
-            } else if (mat.failedTransferFrom != 0L && mat.failedTransferTo != 0L) {
-                blockedTransfers.add(new StationTransferKey(mat.failedTransferFrom, mat.failedTransferTo));
-            } else {
-                penalizedForPass1.addAll(candTp.usedRouteIds);
-            }
-        }
-
-        // Pass 2 & 3: Diverse alternative transit corridors
-        if (transitPlans.isEmpty()) {
-            return;
-        }
-        Set<Long> pen1 = new HashSet<>(penalizedForPass1);
-        pen1.addAll(transitPlans.get(0).routeIds);
-        double altPenFactor = 3.2;
-        for (int attempt = 0; attempt < 14; attempt++) {
-            TransitPlan tpAlt = runTransitDijkstra(ctx, leastWalking ? LEAST_WALK_TRANSFER_PENALTY_SEC : 45.0,
-                    pen1, altPenFactor, blockedOriginStations, blockedDestStations, blockedTransfers);
-            if (tpAlt == null) break;
-            String lbl = tpAlt.transfers == 0 ? "备选 · 直达线路" : "备选 · 换乘方案";
-            MaterializeOutcome matAlt = materializeTransitRouteDetailed(graph, ctx, tpAlt, lbl, destName, prefs);
-            if (matAlt.route != null && passesHardGeometryGate(matAlt.route)) {
-                if (!isDuplicateTransit(matAlt.route, tpAlt.usedRouteIds, transitPlans)) {
-                    transitPlans.add(new TransitCandidate(lbl, matAlt.route, tpAlt.usedRouteIds));
-                    break;
-                }
-                altPenFactor *= 2.5;
-                pen1.addAll(tpAlt.usedRouteIds);
-            } else if (matAlt.failedOriginStation != 0L) {
-                blockedOriginStations.add(matAlt.failedOriginStation);
-            } else if (matAlt.failedDestStation != 0L) {
-                blockedDestStations.add(matAlt.failedDestStation);
-            } else if (matAlt.failedTransferFrom != 0L && matAlt.failedTransferTo != 0L) {
-                blockedTransfers.add(new StationTransferKey(matAlt.failedTransferFrom, matAlt.failedTransferTo));
-            } else {
-                pen1.addAll(tpAlt.usedRouteIds);
-                altPenFactor *= 1.8;
-            }
-        }
-
-        Set<Long> penAll = new HashSet<>(pen1);
-        for (TransitCandidate tc : transitPlans) penAll.addAll(tc.routeIds);
-        double alt2PenFactor = 6.0;
-        for (int attempt = 0; attempt < 10; attempt++) {
-            TransitPlan tpAlt2 = runTransitDijkstra(ctx, leastWalking ? LEAST_WALK_TRANSFER_PENALTY_SEC : 45.0,
-                    penAll, alt2PenFactor, blockedOriginStations, blockedDestStations, blockedTransfers);
-            if (tpAlt2 == null) break;
-            String lbl = tpAlt2.transfers == 0 ? "备选 · 直达线路" : "备选 · 换乘方案";
-            MaterializeOutcome matAlt2 = materializeTransitRouteDetailed(graph, ctx, tpAlt2, lbl, destName, prefs);
-            if (matAlt2.route != null && passesHardGeometryGate(matAlt2.route)) {
-                if (!isDuplicateTransit(matAlt2.route, tpAlt2.usedRouteIds, transitPlans)) {
-                    transitPlans.add(new TransitCandidate(lbl, matAlt2.route, tpAlt2.usedRouteIds));
-                    break;
-                }
-                alt2PenFactor *= 2.5;
-                penAll.addAll(tpAlt2.usedRouteIds);
-            } else if (matAlt2.failedOriginStation != 0L) {
-                blockedOriginStations.add(matAlt2.failedOriginStation);
-            } else if (matAlt2.failedDestStation != 0L) {
-                blockedDestStations.add(matAlt2.failedDestStation);
-            } else if (matAlt2.failedTransferFrom != 0L && matAlt2.failedTransferTo != 0L) {
-                blockedTransfers.add(new StationTransferKey(matAlt2.failedTransferFrom, matAlt2.failedTransferTo));
-            } else {
-                penAll.addAll(tpAlt2.usedRouteIds);
-                alt2PenFactor *= 1.8;
-            }
-        }
-
-        if (tp1 != null && tp1.transfers >= 1 && !prefs.fewerTransfers()) {
-            TransitPlan tpFew = runTransitDijkstra(ctx, 420.0, Set.of(), 1.0,
-                    blockedOriginStations, blockedDestStations, blockedTransfers);
-            if (tpFew != null && tpFew.transfers < tp1.transfers) {
-                MaterializeOutcome matFew = materializeTransitRouteDetailed(graph, ctx, tpFew, "备选 · 少换乘方案", destName, prefs);
-                if (matFew.route != null && passesHardGeometryGate(matFew.route)
-                        && !isDuplicateTransit(matFew.route, tpFew.usedRouteIds, transitPlans)) {
-                    transitPlans.add(new TransitCandidate("备选 · 少换乘方案", matFew.route, tpFew.usedRouteIds));
+                RaptorTransitRouter.TransitCandidate tc = transitPlans.get(i);
+                if (!isDuplicateRoute(tc.route(), out)) {
+                    out.add(new CandidateHolder(tc.label(), tc.route(), tc.routeIds()));
                 }
             }
         }
@@ -604,20 +519,6 @@ public final class NavRouter {
             NavGraph graph,
             double sx, double sy, double sz, boolean startUnknownY,
             double gx, double gy, double gz, boolean goalUnknownY,
-            boolean driving,
-            NavPreferences prefs,
-            Set<Integer> tollEdges,
-            boolean preferWideArterial,
-            boolean strictStandardOnly
-    ) {
-        return planRoadAStar(graph, sx, sy, sz, startUnknownY, gx, gy, gz, goalUnknownY, false,
-                driving, prefs, tollEdges, preferWideArterial, strictStandardOnly);
-    }
-
-    private static RoadPlan planRoadAStar(
-            NavGraph graph,
-            double sx, double sy, double sz, boolean startUnknownY,
-            double gx, double gy, double gz, boolean goalUnknownY,
             boolean goalIsStationExit,
             boolean driving,
             NavPreferences prefs,
@@ -625,9 +526,32 @@ public final class NavRouter {
             boolean preferWideArterial,
             boolean strictStandardOnly
     ) {
+        return planRoadAStar(graph, sx, sy, sz, startUnknownY,
+                NavTarget.ofPoint(gx, gy, gz, goalUnknownY, goalIsStationExit, "目的地"),
+                driving, prefs, tollEdges, preferWideArterial, strictStandardOnly);
+    }
+
+    private static RoadPlan planRoadAStar(
+            NavGraph graph,
+            double sx, double sy, double sz, boolean startUnknownY,
+            NavTarget target,
+            boolean driving,
+            NavPreferences prefs,
+            Set<Integer> tollEdges,
+            boolean preferWideArterial,
+            boolean strictStandardOnly
+    ) {
+        double gx = target.x();
+        double gy = target.y();
+        double gz = target.z();
+        boolean goalUnknownY = target.unknownY();
+        boolean goalIsStationExit = target.isStationExit() || target.kind() == NavTarget.Kind.STATION;
+
         TravelProfile snapProfile = driving ? TravelProfile.DRIVE_ONLY : TravelProfile.WALK_ONLY;
         boolean allowOffroad = !strictStandardOnly;
         int minComp = driving ? graph.effectiveMinDriveCompSize() : graph.effectiveMinWalkCompSize();
+        MlWeightsOverlay ml = graph.mlWeights();
+        boolean hasLearnedBridges = !ml.learnedBridges().isEmpty();
 
         List<NearestEdgeHit> startHits = graph.findNearbyEdgesStrict(
                 sx, sy, sz, snapProfile, MAX_ROAD_SNAP_M, MAX_SNAP_DY, 10, startUnknownY, allowOffroad);
@@ -635,17 +559,37 @@ public final class NavRouter {
         Set<Integer> startComps = new HashSet<>(8);
         int maxStartCompSz = collectHitComponents(graph, startHits, driving, strictStandardOnly, startComps);
 
-        List<NearestEdgeHit> goalHits;
+        List<NearestEdgeHit> goalHits = null;
         Set<Integer> goalComps = new HashSet<>(8);
-        int maxGoalCompSz;
-        boolean intersects;
+        int maxGoalCompSz = 0;
+        boolean intersects = false;
+        boolean usingRoadCorridor = false;
 
-        if (goalIsStationExit && !goalUnknownY) {
+        // Valhalla-style multi-segment named-road corridor seeding for ROAD_CORRIDOR targets
+        if (target.kind() == NavTarget.Kind.ROAD_CORRIDOR && !target.roadNameZh().isEmpty()) {
+            List<StreetAccessEgressRouter.CorridorSeed> cSeeds = StreetAccessEgressRouter.buildRoadCorridorSeeds(
+                    graph, target.roadNameZh(), gx, gz, driving);
+            if (!cSeeds.isEmpty()) {
+                List<NearestEdgeHit> cHits = new ArrayList<>(cSeeds.size());
+                for (StreetAccessEgressRouter.CorridorSeed cs : cSeeds) {
+                    if (isEdgeAllowed(cs.hit().edge(), driving, strictStandardOnly)) {
+                        cHits.add(cs.hit());
+                    }
+                }
+                if (!cHits.isEmpty()) {
+                    goalHits = cHits;
+                    maxGoalCompSz = collectHitComponents(graph, goalHits, driving, strictStandardOnly, goalComps);
+                    intersects = hasComponentIntersection(startComps, goalComps);
+                    usingRoadCorridor = true;
+                }
+            }
+        }
+
+        if (!usingRoadCorridor && goalIsStationExit && !goalUnknownY) {
             // Component-aware StationExit snapping:
             // 1) |dy| <= 10 on compSize >= 20
             // 2) unknownY nearest connected road (<= 80m XZ, compSize >= 20) as road drop-off
-            // 3) If player is starting inside the same local road island as the station exit (e.g. 眷山湖路 -> 桃源山北),
-            //    fall back to local |dy| <= 10 edges so same-island station access still succeeds!
+            // 3) Same-island local fallback (|dy| <= 10)
             goalHits = graph.findNearbyEdgesStrict(
                     gx, gy, gz, snapProfile, MAX_ROAD_SNAP_M, 10.0, 10, false, allowOffroad, minComp);
             maxGoalCompSz = collectHitComponents(graph, goalHits, driving, strictStandardOnly, goalComps);
@@ -677,23 +621,26 @@ public final class NavRouter {
                     }
                 }
             }
-        } else {
+        } else if (!usingRoadCorridor) {
             goalHits = graph.findNearbyEdgesStrict(
                     gx, gy, gz, snapProfile, MAX_ROAD_SNAP_M, MAX_SNAP_DY, 10, goalUnknownY, allowOffroad);
             maxGoalCompSz = collectHitComponents(graph, goalHits, driving, strictStandardOnly, goalComps);
             intersects = hasComponentIntersection(startComps, goalComps);
         }
 
-        // Symmetric start-stub rescue (e.g. starting right on an exit staircase within 20m / |dy| <= 8)
+        // GraphHopper co-planar micro-island rescue (<= 35m XZ, strictly |dy| <= 4.0m) + exit-staircase rescue (<= 20m, |dy| <= 8m)
         if (!intersects && !startUnknownY && maxStartCompSz < minComp) {
             List<NearestEdgeHit> rescuedStart = graph.findNearbyEdgesStrict(
-                    sx, sy, sz, snapProfile, 20.0, 8.0, 10, false, allowOffroad, minComp);
+                    sx, sy, sz, snapProfile, 35.0, MAX_SNAP_DY, 10, false, allowOffroad, minComp);
+            if (rescuedStart.isEmpty()) {
+                rescuedStart = graph.findNearbyEdgesStrict(
+                        sx, sy, sz, snapProfile, 20.0, 8.0, 10, false, allowOffroad, minComp);
+            }
             if (!rescuedStart.isEmpty()) {
                 startHits = rescuedStart;
                 startComps.clear();
                 collectHitComponents(graph, startHits, driving, strictStandardOnly, startComps);
                 intersects = hasComponentIntersection(startComps, goalComps);
-                // Re-check StationExit connected drop-off if start just rescued onto the main component
                 if (!intersects && goalIsStationExit && !goalUnknownY) {
                     List<NearestEdgeHit> dropHits = graph.findNearbyEdgesStrict(
                             gx, gy, gz, snapProfile, 80.0, MAX_SNAP_DY, 10, true, allowOffroad, minComp);
@@ -711,12 +658,14 @@ public final class NavRouter {
             return null;
         }
 
-        // Anti-Island-Trap: when start & goal share 0 components AND goal only hit tiny stubs (< 20 nodes),
-        // retry goalHits filtering minCompSize >= 20 within |dy| <= 8.0 and d2 <= 20m
-        // (rescues exits like 桃花坞 A1 & 树园 A1 even via raw coords without matching dy=20..40 cliffs/rooftops!).
-        if (!intersects && !goalUnknownY && maxGoalCompSz < minComp) {
+        // Symmetric goal co-planar micro-island rescue (<= 35m XZ, |dy| <= 4.0m) + Anti-Island-Trap (<= 20m, |dy| <= 8.0m)
+        if (!intersects && !usingRoadCorridor && !goalUnknownY && maxGoalCompSz < minComp) {
             List<NearestEdgeHit> rescuedGoal = graph.findNearbyEdgesStrict(
-                    gx, gy, gz, snapProfile, 20.0, 8.0, 10, false, allowOffroad, minComp);
+                    gx, gy, gz, snapProfile, 35.0, MAX_SNAP_DY, 10, false, allowOffroad, minComp);
+            if (rescuedGoal.isEmpty()) {
+                rescuedGoal = graph.findNearbyEdgesStrict(
+                        gx, gy, gz, snapProfile, 20.0, 8.0, 10, false, allowOffroad, minComp);
+            }
             if (!rescuedGoal.isEmpty()) {
                 goalHits = rescuedGoal;
                 goalComps.clear();
@@ -725,32 +674,52 @@ public final class NavRouter {
             }
         }
 
-        if (!intersects) {
+        if (!intersects && !hasLearnedBridges) {
             return null;
         }
 
-        // Restrict startHits and goalHits strictly to mutually reachable components
-        startHits = filterHitsByComponents(graph, startHits, driving, strictStandardOnly, goalComps);
-        goalHits = filterHitsByComponents(graph, goalHits, driving, strictStandardOnly, startComps);
-        if (startHits.isEmpty() || goalHits.isEmpty()) {
+        // Restrict startHits and goalHits to mutually reachable components (unless Layer 3 learned bridges can cross)
+        if (intersects) {
+            startHits = filterHitsByComponents(graph, startHits, driving, strictStandardOnly, goalComps);
+            goalHits = filterHitsByComponents(graph, goalHits, driving, strictStandardOnly, startComps);
+        }
+        if (startHits.isEmpty() || goalHits == null || goalHits.isEmpty()) {
             return null;
+        }
+
+        // Compute admissible heuristic bounding box across all goalHits (tight point for POINT, bbox for ROAD_CORRIDOR)
+        double hMinX = Double.POSITIVE_INFINITY, hMaxX = Double.NEGATIVE_INFINITY;
+        double hMinY = Double.POSITIVE_INFINITY, hMaxY = Double.NEGATIVE_INFINITY;
+        double hMinZ = Double.POSITIVE_INFINITY, hMaxZ = Double.NEGATIVE_INFINITY;
+        if (usingRoadCorridor) {
+            for (NearestEdgeHit gh : goalHits) {
+                if (gh.projX() < hMinX) hMinX = gh.projX();
+                if (gh.projX() > hMaxX) hMaxX = gh.projX();
+                if (gh.projY() < hMinY) hMinY = gh.projY();
+                if (gh.projY() > hMaxY) hMaxY = gh.projY();
+                if (gh.projZ() < hMinZ) hMinZ = gh.projZ();
+                if (gh.projZ() > hMaxZ) hMaxZ = gh.projZ();
+            }
+        } else {
+            hMinX = hMaxX = gx;
+            hMinY = hMaxY = gy;
+            hMinZ = hMaxZ = gz;
         }
 
         // Check trivial same-edge direct route:
-        // - If unpenalized, return immediately (fast path).
-        // - If penalized offroad or tolled, keep as baseline candidate so A* can beat it with a step-free detour,
-        //   while falling back to it cleanly if no cheaper multi-edge path exists!
         RoadPlan bestSingleEdgePlan = null;
         double bestSingleEdgeCost = Double.POSITIVE_INFINITY;
         for (NearestEdgeHit sh : startHits) {
             RoadEdge se = sh.edge();
             if (!isEdgeAllowed(se, driving, strictStandardOnly)) continue;
+            double mlMul = ml.edgePenaltyMultiplier(se.id());
             boolean penalizedSingle = (driving && !prefs.allowOffroadWheels() && se.passability() == Passability.DRIVABLE_OFFROAD)
-                    || (tollEdges != null && tollEdges.contains(se.id()));
+                    || (tollEdges != null && tollEdges.contains(se.id()))
+                    || mlMul > 1.05;
             for (NearestEdgeHit gh : goalHits) {
                 if (sh.edgeIndex() == gh.edgeIndex()) {
                     boolean omitStart = startUnknownY || Math.abs(sh.dy()) > MAX_SNAP_DY || sh.dist2d() > MAX_ROAD_SNAP_M;
-                    boolean omitGoal = goalUnknownY || Math.abs(gh.dy()) > MAX_SNAP_DY || gh.dist2d() > MAX_ROAD_SNAP_M;
+                    boolean omitGoal = usingRoadCorridor || goalUnknownY || Math.abs(gh.dy()) > MAX_SNAP_DY || gh.dist2d() > MAX_ROAD_SNAP_M;
                     RoadPlan sp = buildSingleEdgeRoadPlan(sh, gh, sx, sy, sz, omitStart, gx, gy, gz, omitGoal, driving, prefs);
                     if (!penalizedSingle) {
                         return sp;
@@ -759,7 +728,7 @@ public final class NavRouter {
                     double goalAcc = (omitGoal || gh.dist2d() <= ON_ROAD_DIRECT_SNAP_M) ? 0.0 : connectorTimeSec(gh.dist3d());
                     double segLen = se.lengthM() * Math.abs(gh.alongRatio() - sh.alongRatio());
                     double edgeSpd = edgeSpeedMps(se, driving, prefs);
-                    double edgeMul = edgeCostMultiplier(se, driving, prefs, tollEdges, preferWideArterial);
+                    double edgeMul = edgeCostMultiplier(se, driving, prefs, tollEdges, preferWideArterial) * mlMul;
                     double singleCost = startAcc + goalAcc + (segLen / edgeSpd) * edgeMul;
                     if (singleCost < bestSingleEdgeCost) {
                         bestSingleEdgeCost = singleCost;
@@ -771,15 +740,15 @@ public final class NavRouter {
 
         // Goal anchor lookup: nodeId -> best GoalAnchor
         Map<Integer, GoalAnchor> goalAnchors = new HashMap<>(goalHits.size() * 2);
-        double minGoalDist = Double.POSITIVE_INFINITY;
         for (NearestEdgeHit gh : goalHits) {
             if (!isEdgeAllowed(gh.edge(), driving, strictStandardOnly)) continue;
             RoadEdge ge = gh.edge();
-            double accessSec = (goalUnknownY || gh.dist2d() <= ON_ROAD_DIRECT_SNAP_M)
+            double accessSec = (usingRoadCorridor || goalUnknownY || gh.dist2d() <= ON_ROAD_DIRECT_SNAP_M)
                     ? 0.0
                     : connectorTimeSec(gh.dist3d());
             double edgeSpd = edgeSpeedMps(ge, driving, prefs);
-            double edgeCostMul = edgeCostMultiplier(ge, driving, prefs, tollEdges, preferWideArterial);
+            double edgeCostMul = edgeCostMultiplier(ge, driving, prefs, tollEdges, preferWideArterial)
+                    * ml.edgePenaltyMultiplier(ge.id());
 
             double dFrom = ge.lengthM() * gh.alongRatio();
             double dTo = ge.lengthM() * (1.0 - gh.alongRatio());
@@ -788,7 +757,6 @@ public final class NavRouter {
                     (dFrom / edgeSpd) * edgeCostMul + accessSec);
             addGoalAnchor(goalAnchors, ge.toNode(), gh, true, dTo, dTo / edgeSpd + accessSec,
                     (dTo / edgeSpd) * edgeCostMul + accessSec);
-            if (gh.dist3d() < minGoalDist) minGoalDist = gh.dist3d();
         }
         if (goalAnchors.isEmpty()) {
             return null;
@@ -796,8 +764,24 @@ public final class NavRouter {
 
         // Heuristic speed upper bound (admissible for A*)
         double hMaxSpeed = driving ? 22.0 : 5.2;
+        int realEdgeCount = graph.edges().size();
+        List<MlWeightsOverlay.LearnedBridge> allBridges = ml.learnedBridges();
+        Map<Integer, List<Integer>> bridgeArmsByFrom = null;
+        if (hasLearnedBridges) {
+            bridgeArmsByFrom = new HashMap<>(allBridges.size() * 4);
+            for (int bi = 0; bi < allBridges.size(); bi++) {
+                MlWeightsOverlay.LearnedBridge br = allBridges.get(bi);
+                if (!driving || br.drivable()) {
+                    bridgeArmsByFrom.computeIfAbsent(br.fromNodeId(), k -> new ArrayList<>(2))
+                            .add((realEdgeCount + bi) * 2);
+                    bridgeArmsByFrom.computeIfAbsent(br.toNodeId(), k -> new ArrayList<>(2))
+                            .add((realEdgeCount + bi) * 2 + 1);
+                }
+            }
+        }
 
         // Open-addressed primitive maps for Arm state: armId = edgeIdx * 2 + dir (0: from->to, 1: to->from)
+        // Virtual learned bridges use edgeIdx = realEdgeCount + bridgeIdx, dir = 0.
         IntDoubleMap bestG = new IntDoubleMap(4096);
         IntIntMap prevArmMap = new IntIntMap(4096);
         IntIntMap startHitIdxMap = new IntIntMap(64);
@@ -812,7 +796,8 @@ public final class NavRouter {
                     ? 0.0
                     : connectorTimeSec(sh.dist3d());
             double edgeSpd = edgeSpeedMps(se, driving, prefs);
-            double edgeCostMul = edgeCostMultiplier(se, driving, prefs, tollEdges, preferWideArterial);
+            double edgeCostMul = edgeCostMultiplier(se, driving, prefs, tollEdges, preferWideArterial)
+                    * ml.edgePenaltyMultiplier(se.id());
 
             // Direction 0: leave from proj toward toNode
             double remTo = se.lengthM() * (1.0 - sh.alongRatio());
@@ -824,7 +809,7 @@ public final class NavRouter {
                 prevArmMap.put(arm0, -1);
                 startHitIdxMap.put(arm0, hi);
                 NavNode toN = graph.nodeById(se.toNode());
-                double h = toN == null ? 0.0 : dist3d(toN.x(), toN.y(), toN.z(), gx, gy, gz) / hMaxSpeed;
+                double h = toN == null ? 0.0 : dist3dToBox(toN.x(), toN.y(), toN.z(), hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ) / hMaxSpeed;
                 open.add(new ArmState(arm0, se.toNode(), cost0, eta0, cost0 + h));
             }
 
@@ -838,7 +823,7 @@ public final class NavRouter {
                 prevArmMap.put(arm1, -1);
                 startHitIdxMap.put(arm1, hi);
                 NavNode fromN = graph.nodeById(se.fromNode());
-                double h = fromN == null ? 0.0 : dist3d(fromN.x(), fromN.y(), fromN.z(), gx, gy, gz) / hMaxSpeed;
+                double h = fromN == null ? 0.0 : dist3dToBox(fromN.x(), fromN.y(), fromN.z(), hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ) / hMaxSpeed;
                 open.add(new ArmState(arm1, se.fromNode(), cost1, eta1, cost1 + h));
             }
         }
@@ -872,16 +857,17 @@ public final class NavRouter {
             }
 
             int curEdgeIdx = cur.armId >>> 1;
+            boolean curIsBridge = curEdgeIdx >= realEdgeCount;
             boolean curForward = (cur.armId & 1) == 0;
-            RoadEdge curEdge = graph.edgeByIndex(curEdgeIdx);
-            double[] inDir = arrivalTangent(curEdge, curForward);
+            RoadEdge curEdge = curIsBridge ? null : graph.edgeByIndex(curEdgeIdx);
+            double[] inDir = curEdge != null ? arrivalTangent(curEdge, curForward) : null;
 
             int aStart = graph.adjStart(cur.nodeId);
             int aEnd = graph.adjEnd(cur.nodeId);
             for (int ap = aStart; ap < aEnd; ap++) {
                 int nextEdgeIdx = graph.adjEdge(ap);
                 // Explicit U-turn ban: never immediately reverse back onto the same edge
-                if (nextEdgeIdx == curEdgeIdx) {
+                if (!curIsBridge && nextEdgeIdx == curEdgeIdx) {
                     continue;
                 }
                 RoadEdge nextEdge = graph.edgeByIndex(nextEdgeIdx);
@@ -893,31 +879,60 @@ public final class NavRouter {
                 int nextArm = nextEdgeIdx * 2 + (nextForward ? 0 : 1);
 
                 // Smooth turn-angle cost (>= 25 deg) & highway hairpin ban
-                double[] outDir = departureTangent(nextEdge, nextForward);
-                double turnDeg = angleDeg2d(inDir[0], inDir[1], outDir[0], outDir[1]);
-                if (driving && turnDeg >= 155.0 && (curEdge.isHighway() || nextEdge.isHighway())) {
-                    continue; // forbid highway hairpin U-turns
-                }
                 double turnPenaltySec = 0.0;
-                if (turnDeg >= TURN_PENALTY_MIN_DEG) {
-                    double turnBlocks = driving ? 45.0 : 10.0;
-                    double baseSpd = driving ? 14.0 : 4.2;
-                    turnPenaltySec = turnBlocks * (turnDeg / 90.0) / baseSpd;
+                if (inDir != null) {
+                    double[] outDir = departureTangent(nextEdge, nextForward);
+                    double turnDeg = angleDeg2d(inDir[0], inDir[1], outDir[0], outDir[1]);
+                    if (driving && turnDeg >= 155.0 && (curEdge.isHighway() || nextEdge.isHighway())) {
+                        continue; // forbid highway hairpin U-turns
+                    }
+                    if (turnDeg >= TURN_PENALTY_MIN_DEG) {
+                        double turnBlocks = driving ? 45.0 : 10.0;
+                        double baseSpd = driving ? 14.0 : 4.2;
+                        turnPenaltySec = turnBlocks * (turnDeg / 90.0) / baseSpd;
+                    }
                 }
 
                 double spd = edgeSpeedMps(nextEdge, driving, prefs);
                 double rawTime = Math.max(0.1, nextEdge.lengthM()) / spd;
-                double mul = edgeCostMultiplier(nextEdge, driving, prefs, tollEdges, preferWideArterial);
+                double mul = edgeCostMultiplier(nextEdge, driving, prefs, tollEdges, preferWideArterial)
+                        * ml.edgePenaltyMultiplier(nextEdge.id());
                 double nextG = cur.g + rawTime * mul + turnPenaltySec;
 
                 if (nextG < bestG.getOrInf(nextArm)) {
                     bestG.put(nextArm, nextG);
                     prevArmMap.put(nextArm, cur.armId);
                     NavNode nn = graph.nodeById(nextNodeId);
-                    double h = nn == null ? 0.0 : dist3d(nn.x(), nn.y(), nn.z(), gx, gy, gz) / hMaxSpeed;
+                    double h = nn == null ? 0.0 : dist3dToBox(nn.x(), nn.y(), nn.z(), hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ) / hMaxSpeed;
                     double f = nextG + h;
                     if (f < bestGoalTotalCost) {
                         open.add(new ArmState(nextArm, nextNodeId, nextG, cur.etaSec + rawTime, f));
+                    }
+                }
+            }
+
+            // Layer 3: Expand verified learned micro-bridges (bidirectional) out of cur.nodeId
+            if (bridgeArmsByFrom != null) {
+                List<Integer> bList = bridgeArmsByFrom.get(cur.nodeId);
+                if (bList != null) {
+                    for (int nextArm : bList) {
+                        int bi = (nextArm >>> 1) - realEdgeCount;
+                        boolean fwd = (nextArm & 1) == 0;
+                        MlWeightsOverlay.LearnedBridge br = allBridges.get(bi);
+                        int nextNode = fwd ? br.toNodeId() : br.fromNodeId();
+                        double spd = driving ? 9.0 : 3.8;
+                        double rawTime = Math.max(0.5, br.lengthM()) / spd + 2.0;
+                        double nextG = cur.g + rawTime * 1.15;
+                        if (nextG < bestG.getOrInf(nextArm)) {
+                            bestG.put(nextArm, nextG);
+                            prevArmMap.put(nextArm, cur.armId);
+                            NavNode nn = graph.nodeById(nextNode);
+                            double h = nn == null ? 0.0 : dist3dToBox(nn.x(), nn.y(), nn.z(), hMinX, hMaxX, hMinY, hMaxY, hMinZ, hMaxZ) / hMaxSpeed;
+                            double f = nextG + h;
+                            if (f < bestGoalTotalCost) {
+                                open.add(new ArmState(nextArm, nextNode, nextG, cur.etaSec + rawTime, f));
+                            }
+                        }
                     }
                 }
             }
@@ -944,11 +959,21 @@ public final class NavRouter {
 
         boolean omitStartChord = startUnknownY
                 || Math.abs(startHit.dy()) > MAX_SNAP_DY || startHit.dist2d() > MAX_ROAD_SNAP_M;
-        boolean omitGoalChord = goalUnknownY
+        boolean omitGoalChord = usingRoadCorridor || goalUnknownY
                 || Math.abs(goalHit.dy()) > MAX_SNAP_DY || goalHit.dist2d() > MAX_ROAD_SNAP_M;
         return assembleRoadPlan(graph, armChain, startHit, goalHit, bestGoalAnchor.enterFromToNode,
                 bestGoalAnchor.remDistM,
                 sx, sy, sz, omitStartChord, gx, gy, gz, omitGoalChord, driving, bestGoalEta);
+    }
+
+    private static double dist3dToBox(
+            double x, double y, double z,
+            double minX, double maxX, double minY, double maxY, double minZ, double maxZ
+    ) {
+        double dx = x < minX ? (minX - x) : (x > maxX ? (x - maxX) : 0.0);
+        double dy = y < minY ? (minY - y) : (y > maxY ? (y - maxY) : 0.0);
+        double dz = z < minZ ? (minZ - z) : (z > maxZ ? (z - maxZ) : 0.0);
+        return Math.sqrt(dx * dx + dy * dy + dz * dz);
     }
 
     private static int collectHitComponents(
@@ -1069,9 +1094,23 @@ public final class NavRouter {
             pts.add(new double[]{sx, sy, sz});
         }
 
+        int realEdgeCount = graph.edges().size();
+        List<MlWeightsOverlay.LearnedBridge> allBridges = graph.mlWeights().learnedBridges();
         for (int i = 0; i < armChain.size(); i++) {
             int arm = armChain.get(i);
             int ei = arm >>> 1;
+            if (ei >= realEdgeCount) {
+                int bi = ei - realEdgeCount;
+                boolean fwd = (arm & 1) == 0;
+                if (bi >= 0 && bi < allBridges.size()) {
+                    MlWeightsOverlay.LearnedBridge br = allBridges.get(bi);
+                    NavNode toN = graph.nodeById(fwd ? br.toNodeId() : br.fromNodeId());
+                    if (toN != null) {
+                        appendPointIfDistinct(pts, toN.x(), toN.y(), toN.z());
+                    }
+                }
+                continue;
+            }
             boolean forward = (arm & 1) == 0;
             RoadEdge e = graph.edgeByIndex(ei);
             edgeIndices.add(ei);
@@ -1134,7 +1173,7 @@ public final class NavRouter {
         return buildRoute(labelZh, summary, 0, List.of(leg));
     }
 
-    private static List<TurnInstruction> generateTurnInstructions(
+    static List<TurnInstruction> generateTurnInstructions(
             NavGraph graph,
             List<double[]> pts,
             List<EdgeSpan> spans,
@@ -1315,839 +1354,10 @@ public final class NavRouter {
     }
 
     // =========================================================================
-    // True Multi-Modal Transit Planner (Drive/Walk + Multi-Leg MTR/Bus/HSR/Air/Boat + Walk)
-    // =========================================================================
-
-    private static TransitContext prepareTransitContext(
-            NavGraph graph,
-            double sx, double sy, double sz, boolean startUnknownY,
-            double gx, double gy, double gz, boolean goalUnknownY,
-            boolean goalIsStationExit,
-            NavPreferences prefs,
-            boolean leastWalking
-    ) {
-        // 1. Collect operational & preference-allowed transit routes
-        List<TransitRoute> allowedRoutes = new ArrayList<>();
-        Set<Long> servedStations = new HashSet<>();
-        Map<Long, List<RouteStopRef>> stationBoardRefs = new HashMap<>();
-
-        for (TransitRoute rt : graph.transitRoutes()) {
-            if (!rt.isOperational()) continue;
-            if (!prefs.allowsMode(rt.mode())) continue;
-            int rIdx = allowedRoutes.size();
-            allowedRoutes.add(rt);
-            List<TransitStop> stops = rt.stops();
-            for (int si = 0; si < stops.size(); si++) {
-                long stId = stops.get(si).stationId();
-                servedStations.add(stId);
-                if (si < stops.size() - 1) {
-                    stationBoardRefs.computeIfAbsent(stId, k -> new ArrayList<>()).add(new RouteStopRef(rIdx, si));
-                }
-            }
-        }
-        if (allowedRoutes.isEmpty()) {
-            return null;
-        }
-
-        // 2. Find candidate origin StationExits near S (up to 16 distinct served stations)
-        List<AccessEntry> originAccess = findOriginExits(graph, sx, sy, sz, startUnknownY,
-                gx, gy, gz, servedStations, prefs, leastWalking);
-        if (originAccess.isEmpty()) {
-            return null;
-        }
-
-        // 3. Find candidate destination StationExits near G (up to 16 distinct served stations)
-        List<EgressEntry> destEgress = findDestinationExits(graph, gx, gy, gz, goalUnknownY,
-                sx, sy, sz, servedStations, leastWalking);
-        if (destEgress.isEmpty()) {
-            return null;
-        }
-
-        // 4. Compute station representative positions for inter-station walking transfers
-        Map<Long, double[]> stationCoords = new HashMap<>(servedStations.size() * 2);
-        for (TransitRoute rt : allowedRoutes) {
-            for (TransitStop st : rt.stops()) {
-                stationCoords.putIfAbsent(st.stationId(), new double[]{st.x(), st.y(), st.z()});
-            }
-        }
-        for (StationExit ex : graph.exits()) {
-            if (servedStations.contains(ex.stationId())) {
-                stationCoords.put(ex.stationId(), new double[]{ex.x(), ex.y(), ex.z()});
-            }
-        }
-
-        // Build nearby inter-station walk transfers (<= 380m 2D)
-        Map<Long, List<StationWalkTransfer>> walkTransfers = buildInterStationTransfers(stationCoords, leastWalking);
-
-        return new TransitContext(
-                sx, sy, sz, startUnknownY, gx, gy, gz, goalUnknownY, goalIsStationExit, leastWalking,
-                allowedRoutes, stationBoardRefs, walkTransfers, originAccess, destEgress
-        );
-    }
-
-    private static List<AccessEntry> findOriginExits(
-            NavGraph graph,
-            double sx, double sy, double sz, boolean startUnknownY,
-            double gx, double gy, double gz,
-            Set<Long> servedStations,
-            NavPreferences prefs,
-            boolean leastWalking
-    ) {
-        List<StationExit> raw = graph.findExitsNear(sx, sy, sz, 1500.0);
-        if (countDistinctServed(raw, servedStations) < 6) {
-            raw = graph.findExitsNear(sx, sy, sz, 4500.0);
-        }
-        double directSG = Math.hypot(gx - sx, gz - sz);
-
-        // Pick closest same-level / road-connected exit per served station (avoiding buried/elevated platform traps!)
-        Map<Long, StationExit> bestByStation = new HashMap<>();
-        Map<Long, Double> bestScoreByStation = new HashMap<>();
-        // Also detect if start is right at a real station exit (<= 25m, |dy| <= 4) of a co-located hub (e.g. 树园 HSR -> 树园都会 Metro)
-        StationExit immediateHubExit = null;
-        for (StationExit ex : raw) {
-            if (!startUnknownY) {
-                double h = Math.hypot(ex.x() - sx, ex.z() - sz);
-                double dy = Math.abs(ex.y() - sy);
-                if (h <= 25.0 && dy <= MAX_SNAP_DY && (immediateHubExit == null
-                        || h < Math.hypot(immediateHubExit.x() - sx, immediateHubExit.z() - sz))) {
-                    immediateHubExit = ex;
-                }
-            }
-            if (!servedStations.contains(ex.stationId())) continue;
-            double sc = scoreExitProximity(sx, sy, sz, startUnknownY, ex);
-            Double prev = bestScoreByStation.get(ex.stationId());
-            if (prev == null || sc < prev) {
-                bestScoreByStation.put(ex.stationId(), sc);
-                bestByStation.put(ex.stationId(), ex);
-            }
-        }
-        // If standing right at a co-located hub entrance (e.g. 树园 A1), allow entering co-located served station (树园都会)
-        if (immediateHubExit != null && !servedStations.contains(immediateHubExit.stationId())) {
-            Map<Long, Double> bestHubH = new HashMap<>();
-            for (StationExit ex : raw) {
-                if (!servedStations.contains(ex.stationId())) continue;
-                if (isCoLocatedStationComplex(immediateHubExit, ex)) {
-                    double h = Math.hypot(ex.x() - immediateHubExit.x(), ex.z() - immediateHubExit.z());
-                    if (h < bestHubH.getOrDefault(ex.stationId(), Double.POSITIVE_INFINITY)) {
-                        bestHubH.put(ex.stationId(), h);
-                        bestByStation.put(ex.stationId(), ex);
-                        bestScoreByStation.put(ex.stationId(), 5.0);
-                    }
-                }
-            }
-        }
-
-        List<StationExit> candidates = new ArrayList<>(bestByStation.values());
-        candidates.sort(Comparator.comparingDouble(ex -> {
-            double dAcc = Math.hypot(ex.x() - sx, ex.z() - sz);
-            if (leastWalking) {
-                return dAcc + (startUnknownY ? 0.0 : Math.abs(ex.y() - sy) * 3.0);
-            }
-            double dRem = Math.hypot(gx - ex.x(), gz - ex.z());
-            double progress = Math.max(-200.0, directSG - dRem);
-            return dAcc - 0.22 * progress;
-        }));
-
-        // Precompute drivable connected components reachable from start S so we never seed
-        // an unreachable distant station across a mountain/river without a connecting road!
-        // Always allow offroad edges when computing startDriveComps so players starting on an
-        // offroad-tagged street can still drive to transit hubs.
-        Set<Integer> startDriveComps = new HashSet<>();
-        if (!leastWalking) {
-            for (NearestEdgeHit h : graph.findNearbyEdgesStrict(
-                    sx, sy, sz, TravelProfile.DRIVE_ONLY, MAX_ROAD_SNAP_M, MAX_SNAP_DY, 6, startUnknownY, true)) {
-                int c1 = graph.driveComponentOf(h.edge().fromNode());
-                int c2 = graph.driveComponentOf(h.edge().toNode());
-                if (c1 >= 0) startDriveComps.add(c1);
-                if (c2 >= 0) startDriveComps.add(c2);
-            }
-        }
-
-        List<AccessEntry> out = new ArrayList<>();
-        int maxTry = Math.min(candidates.size(), 24);
-        for (int i = 0; i < maxTry; i++) {
-            StationExit ex = candidates.get(i);
-            double straight = dist3d(sx, sy, sz, ex.x(), ex.y(), ex.z());
-            double horiz = Math.hypot(ex.x() - sx, ex.z() - sz);
-            double dy = startUnknownY ? 0.0 : Math.abs(ex.y() - sy);
-            boolean useWalk = leastWalking || straight < SHORT_WALK_THRESHOLD_M;
-            double accessCostSec;
-            double gateSec = fareControlEntrySec(ex.fareControl());
-            if (leastWalking) {
-                // P1.3: Strong walking-distance penalty (walk_dist * 8)
-                accessCostSec = straight * LEAST_WALK_PENALTY_PER_M + (straight / 4.2) + gateSec;
-            } else if (horiz < 15.0 && dy <= STATION_COMPLEX_DY) {
-                accessCostSec = Math.max(2.0, straight / 4.2) + gateSec;
-            } else if (useWalk) {
-                accessCostSec = (straight * 1.18) / 4.3 + gateSec;
-            } else {
-                boolean drvReachable = isExitDriveReachable(graph, ex, startDriveComps);
-                if (!drvReachable && straight > 400.0) {
-                    continue;
-                }
-                if (drvReachable) {
-                    accessCostSec = (straight * 1.25) / 14.0 + 18.0 + gateSec; // +18s parking/dismount
-                } else {
-                    useWalk = true;
-                    accessCostSec = (straight * 1.22) / 4.2 + gateSec;
-                }
-            }
-            out.add(new AccessEntry(ex, useWalk, accessCostSec, straight));
-            if (out.size() >= 16) {
-                break;
-            }
-        }
-        return out;
-    }
-
-    private static double scoreExitProximity(double px, double py, double pz, boolean unknownY, StationExit ex) {
-        double h = Math.hypot(ex.x() - px, ex.z() - pz);
-        if (unknownY) {
-            return h + (ex.snapDistM() <= MAX_ROAD_SNAP_M ? 0.0 : 25.0);
-        }
-        double dy = Math.abs(ex.y() - py);
-        // Strongly prefer exits on the same elevation level (|dy| <= 4) over buried/elevated platforms
-        double yPen = (dy <= MAX_SNAP_DY) ? (dy * 0.5)
-                : ((h <= STATION_COMPLEX_HORIZ_M && dy <= STATION_COMPLEX_DY) ? (dy * 1.0) : (dy * 14.0));
-        double snapPen = ex.snapDistM() <= MAX_ROAD_SNAP_M ? 0.0 : 30.0;
-        return h + yPen + snapPen;
-    }
-
-    private static boolean isExitDriveReachable(NavGraph graph, StationExit ex, Set<Integer> startComps) {
-        if (startComps.isEmpty()) return false;
-        int sn = ex.snappedNodeId();
-        if (sn >= 0 && startComps.contains(graph.driveComponentOf(sn))) {
-            return true;
-        }
-        for (NearestEdgeHit h : graph.findNearbyEdgesStrict(
-                ex.x(), ex.y(), ex.z(), TravelProfile.DRIVE_ONLY, MAX_ROAD_SNAP_M, MAX_SNAP_DY, 4, false, true)) {
-            if (startComps.contains(graph.driveComponentOf(h.edge().fromNode()))
-                    || startComps.contains(graph.driveComponentOf(h.edge().toNode()))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static List<EgressEntry> findDestinationExits(
-            NavGraph graph,
-            double gx, double gy, double gz, boolean goalUnknownY,
-            double sx, double sy, double sz,
-            Set<Long> servedStations,
-            boolean leastWalking
-    ) {
-        List<StationExit> raw = graph.findExitsNear(gx, gy, gz, 1500.0);
-        if (countDistinctServed(raw, servedStations) < 6) {
-            raw = graph.findExitsNear(gx, gy, gz, 4500.0);
-        }
-
-        Map<Long, StationExit> bestByStation = new HashMap<>();
-        Map<Long, Double> bestScoreByStation = new HashMap<>();
-        for (StationExit ex : raw) {
-            if (!servedStations.contains(ex.stationId())) continue;
-            double sc = scoreExitProximity(gx, gy, gz, goalUnknownY, ex);
-            Double prev = bestScoreByStation.get(ex.stationId());
-            if (prev == null || sc < prev) {
-                bestScoreByStation.put(ex.stationId(), sc);
-                bestByStation.put(ex.stationId(), ex);
-            }
-        }
-
-        List<StationExit> candidates = new ArrayList<>(bestByStation.values());
-        candidates.sort(Comparator.comparingDouble(ex -> bestScoreByStation.getOrDefault(ex.stationId(), Double.POSITIVE_INFINITY)));
-
-        List<EgressEntry> out = new ArrayList<>();
-        int maxTry = Math.min(candidates.size(), 18);
-        for (int i = 0; i < maxTry; i++) {
-            StationExit ex = candidates.get(i);
-            double straight = dist3d(gx, gy, gz, ex.x(), ex.y(), ex.z());
-            double gateSec = fareControlExitSec(ex.fareControl());
-            double walkCostSec = leastWalking
-                    ? (straight * LEAST_WALK_PENALTY_PER_M + (straight / 4.2) + gateSec)
-                    : ((straight * 1.18) / 4.3 + gateSec);
-            out.add(new EgressEntry(ex, walkCostSec, straight));
-        }
-        return out;
-    }
-
-    private static Map<Long, List<StationWalkTransfer>> buildInterStationTransfers(
-            Map<Long, double[]> stationCoords, boolean leastWalking
-    ) {
-        // Spatial bucket 400m
-        Map<Long, List<Long>> buckets = new HashMap<>();
-        for (Map.Entry<Long, double[]> en : stationCoords.entrySet()) {
-            double[] p = en.getValue();
-            long key = (((long) (int) Math.floor(p[0] / 400.0)) << 32)
-                    | (((int) Math.floor(p[2] / 400.0)) & 0xFFFFFFFFL);
-            buckets.computeIfAbsent(key, k -> new ArrayList<>()).add(en.getKey());
-        }
-
-        Map<Long, List<StationWalkTransfer>> out = new HashMap<>();
-        double maxSq = MAX_TRANSIT_TRANSFER_WALK_M * MAX_TRANSIT_TRANSFER_WALK_M;
-        for (Map.Entry<Long, double[]> en : stationCoords.entrySet()) {
-            long idA = en.getKey();
-            double[] pA = en.getValue();
-            int cx = (int) Math.floor(pA[0] / 400.0);
-            int cz = (int) Math.floor(pA[2] / 400.0);
-            List<StationWalkTransfer> near = null;
-            for (int dx = -1; dx <= 1; dx++) {
-                for (int dz = -1; dz <= 1; dz++) {
-                    long key = (((long) (cx + dx)) << 32) | ((cz + dz) & 0xFFFFFFFFL);
-                    List<Long> b = buckets.get(key);
-                    if (b == null) continue;
-                    for (long idB : b) {
-                        if (idB == idA) continue;
-                        double[] pB = stationCoords.get(idB);
-                        double d2Sq = (pA[0] - pB[0]) * (pA[0] - pB[0]) + (pA[2] - pB[2]) * (pA[2] - pB[2]);
-                        if (d2Sq <= maxSq) {
-                            double dist = Math.sqrt(d2Sq);
-                            if (near == null) near = new ArrayList<>();
-                            double cost = leastWalking
-                                    ? (dist * LEAST_WALK_PENALTY_PER_M + dist / 4.2 + LEAST_WALK_TRANSFER_PENALTY_SEC)
-                                    : (dist / 4.2 + 50.0);
-                            near.add(new StationWalkTransfer(idB, dist, cost));
-                        }
-                    }
-                }
-            }
-            if (near != null) {
-                near.sort(Comparator.comparingDouble(t -> t.distM));
-                if (near.size() > 6) {
-                    near = near.subList(0, 6);
-                }
-                out.put(idA, near);
-            }
-        }
-        return out;
-    }
-
-    private record StationTransferKey(long fromStationId, long toStationId) {}
-
-    private static TransitPlan runTransitDijkstra(
-            TransitContext ctx,
-            double transferPenaltySec,
-            Set<Long> penalizedRouteIds,
-            double routePenaltyFactor,
-            Set<Long> blockedOriginStations,
-            Set<Long> blockedDestStations,
-            Set<StationTransferKey> blockedTransfers
-    ) {
-        Map<Long, EgressEntry> egressMap = new HashMap<>();
-        for (EgressEntry ee : ctx.destEgress) {
-            if (blockedDestStations.contains(ee.exit.stationId())) continue;
-            egressMap.put(ee.exit.stationId(), ee);
-        }
-        if (egressMap.isEmpty()) {
-            return null;
-        }
-
-        // Dual-state Dijkstra on stationId:
-        // stateKey = stationId + boarded flag (0 = at origin ready to board, 1 = has ridden >=1 transit leg)
-        Map<StationStateKey, Double> bestCost = new HashMap<>(512);
-        Map<StationStateKey, TransitLabel> bestLabel = new HashMap<>(512);
-        PriorityQueue<TransitLabel> pq = new PriorityQueue<>(256, Comparator.comparingDouble(l -> l.costSec));
-
-        for (AccessEntry ae : ctx.originAccess) {
-            if (blockedOriginStations.contains(ae.exit.stationId())) continue;
-            StationStateKey key = new StationStateKey(ae.exit.stationId(), false);
-            if (ae.accessSec < bestCost.getOrDefault(key, Double.POSITIVE_INFINITY)) {
-                TransitLabel lbl = new TransitLabel(
-                        ae.exit.stationId(), false, ae.accessSec, ae.accessSec, 0,
-                        null, -1, -1, -1, ae, null
-                );
-                bestCost.put(key, ae.accessSec);
-                bestLabel.put(key, lbl);
-                pq.add(lbl);
-            }
-        }
-
-        double bestGoalCost = Double.POSITIVE_INFINITY;
-        TransitLabel bestGoalLabel = null;
-        EgressEntry bestGoalEgress = null;
-
-        while (!pq.isEmpty()) {
-            TransitLabel cur = pq.poll();
-            if (cur.costSec >= bestGoalCost) {
-                break;
-            }
-            StationStateKey curKey = new StationStateKey(cur.stationId, cur.boarded);
-            if (cur.costSec > bestCost.getOrDefault(curKey, Double.POSITIVE_INFINITY) + 1e-6) {
-                continue;
-            }
-
-            // Can only terminate after riding at least 1 transit leg (boarded == true)
-            if (cur.boarded) {
-                EgressEntry ee = egressMap.get(cur.stationId);
-                if (ee != null) {
-                    double totCost = cur.costSec + ee.egressSec;
-                    if (totCost < bestGoalCost) {
-                        bestGoalCost = totCost;
-                        bestGoalLabel = cur;
-                        bestGoalEgress = ee;
-                    }
-                }
-            }
-
-            // Limit to <= 3 transfers (4 transit legs max)
-            if (cur.transfers >= 4) {
-                continue;
-            }
-
-            // Expand boarding any allowed route stopping at cur.stationId
-            List<RouteStopRef> refs = ctx.stationBoardRefs.get(cur.stationId);
-            if (refs != null) {
-                for (RouteStopRef ref : refs) {
-                    TransitRoute rt = ctx.allowedRoutes.get(ref.routeIdx);
-                    // Avoid immediately re-boarding the exact same route
-                    if (cur.routeIdx == ref.routeIdx) {
-                        continue;
-                    }
-                    // P0.3: Remove artificial 240s/420s transit wait cap — use truthful data-driven half-headway!
-                    double waitSec = Math.max(15.0, rt.headwaySec() * 0.5);
-                    double searchWaitSec = waitSec;
-                    double modeOverhead = (rt.mode() == TransitMode.AIRPLANE) ? 55.0 : 0.0;
-                    double transCost = cur.boarded ? (40.0 + transferPenaltySec) : 0.0;
-                    double transEta = cur.boarded ? 40.0 : 0.0;
-                    double penMul = penalizedRouteIds.contains(rt.routeId()) ? routePenaltyFactor : 1.0;
-
-                    List<TransitStop> stops = rt.stops();
-                    double rideEta = 0.0;
-                    double cruise = Math.max(5.0, rt.cruiseSpeedMps());
-
-                    for (int toIdx = ref.stopIdx + 1; toIdx < stops.size(); toIdx++) {
-                        TransitStop sPrev = stops.get(toIdx - 1);
-                        TransitStop sNext = stops.get(toIdx);
-                        double hopDist = dist3d(sPrev.x(), sPrev.y(), sPrev.z(), sNext.x(), sNext.y(), sNext.z());
-                        double dwell = (toIdx - 1 == ref.stopIdx) ? 0.0 : Math.max(5.0, sPrev.dwellSec());
-                        rideEta += hopDist / cruise + dwell + 5.0;
-
-                        if (sNext.stationId() == cur.stationId) {
-                            continue;
-                        }
-
-                        double nextEta = cur.etaSec + transEta + waitSec + modeOverhead + rideEta;
-                        double nextCost = cur.costSec + transCost
-                                + (searchWaitSec + modeOverhead + rideEta) * penMul;
-                        if (nextCost >= bestGoalCost) {
-                            continue;
-                        }
-
-                        StationStateKey nk = new StationStateKey(sNext.stationId(), true);
-                        if (nextCost < bestCost.getOrDefault(nk, Double.POSITIVE_INFINITY)) {
-                            int nextTransfers = cur.boarded ? cur.transfers + 1 : 0;
-                            TransitLabel nl = new TransitLabel(
-                                    sNext.stationId(), true, nextCost, nextEta, nextTransfers,
-                                    cur, ref.routeIdx, ref.stopIdx, toIdx, cur.originAccess, null
-                            );
-                            bestCost.put(nk, nextCost);
-                            bestLabel.put(nk, nl);
-                            pq.add(nl);
-                        }
-                    }
-                }
-            }
-
-            // Expand out-of-station walking transfers to nearby stations (only if we didn't just walk)
-            if (cur.walkTransfer == null) {
-                List<StationWalkTransfer> wts = ctx.walkTransfers.get(cur.stationId);
-                if (wts != null) {
-                    for (StationWalkTransfer wt : wts) {
-                        if (blockedTransfers.contains(new StationTransferKey(cur.stationId, wt.toStationId))) {
-                            continue;
-                        }
-                        double nextCost = cur.costSec + wt.walkSec + (cur.boarded ? transferPenaltySec * 0.5 : 0.0);
-                        if (nextCost >= bestGoalCost) continue;
-                        StationStateKey nk = new StationStateKey(wt.toStationId, cur.boarded);
-                        if (nextCost < bestCost.getOrDefault(nk, Double.POSITIVE_INFINITY)) {
-                            TransitLabel nl = new TransitLabel(
-                                    wt.toStationId, cur.boarded, nextCost, cur.etaSec + wt.walkSec, cur.transfers,
-                                    cur, -1, -1, -1, cur.originAccess, wt
-                            );
-                            bestCost.put(nk, nextCost);
-                            bestLabel.put(nk, nl);
-                            pq.add(nl);
-                        }
-                    }
-                }
-            }
-        }
-
-        if (bestGoalLabel == null || bestGoalEgress == null) {
-            return null;
-        }
-
-        // Unwind transit steps
-        List<TransitLabel> chain = new ArrayList<>();
-        Set<Long> usedRouteIds = new HashSet<>();
-        TransitLabel c = bestGoalLabel;
-        while (c != null) {
-            if (c.routeIdx >= 0) {
-                usedRouteIds.add(ctx.allowedRoutes.get(c.routeIdx).routeId());
-            }
-            chain.add(c);
-            c = c.prev;
-        }
-        Collections.reverse(chain);
-
-        return new TransitPlan(
-                bestGoalLabel.originAccess,
-                bestGoalEgress,
-                chain,
-                usedRouteIds,
-                bestGoalLabel.transfers,
-                bestGoalLabel.etaSec + bestGoalEgress.egressSec
-        );
-    }
-
-    private record MaterializeOutcome(
-            NavRoute route, long failedOriginStation, long failedDestStation,
-            long failedTransferFrom, long failedTransferTo
-    ) {
-        MaterializeOutcome(NavRoute route, long failedOriginStation, long failedDestStation) {
-            this(route, failedOriginStation, failedDestStation, 0L, 0L);
-        }
-    }
-
-    private static MaterializeOutcome materializeTransitRouteDetailed(
-            NavGraph graph,
-            TransitContext ctx,
-            TransitPlan tp,
-            String labelZh,
-            String destName,
-            NavPreferences prefs
-    ) {
-        List<NavLeg> legs = new ArrayList<>();
-        StationExit entryExit = tp.originAccess.exit;
-        StationExit alightExit = tp.destEgress.exit;
-
-        // 1. Access leg: Start -> entryExit (try primary exit, then other exits of same station if needed!)
-        List<StationExit> originCandidates = orderedStationExits(graph, entryExit, ctx.sx, ctx.sy, ctx.sz, ctx.startUnknownY);
-        NavLeg accLeg = null;
-        boolean accTooClose = false;
-        StationExit chosenEntry = entryExit;
-        for (StationExit candEx : originCandidates) {
-            double accHoriz = Math.hypot(candEx.x() - ctx.sx, candEx.z() - ctx.sz);
-            double accDy = ctx.startUnknownY ? 0.0 : Math.abs(candEx.y() - ctx.sy);
-            if (accHoriz < 8.0 && accDy <= STATION_COMPLEX_DY) {
-                chosenEntry = candEx;
-                accTooClose = true;
-                break;
-            }
-            boolean driveAccess = !ctx.leastWalking && !tp.originAccess.walkAccess && accHoriz >= SHORT_WALK_THRESHOLD_M;
-            RoadPlan accRoad = null;
-            if (driveAccess) {
-                accRoad = planRoadAStar(graph, ctx.sx, ctx.sy, ctx.sz, ctx.startUnknownY,
-                        candEx.x(), candEx.y(), candEx.z(), false, true, true, prefs, null, false, false);
-            }
-            if (accRoad == null) {
-                driveAccess = false;
-                accRoad = planRoadAStar(graph, ctx.sx, ctx.sy, ctx.sz, ctx.startUnknownY,
-                        candEx.x(), candEx.y(), candEx.z(), false, true, false, prefs, null, false, false);
-            }
-            if (accRoad != null) {
-                chosenEntry = candEx;
-                List<TurnInstruction> accTurns = generateTurnInstructions(graph, accRoad.polylineXyz, accRoad.spans, candEx.displayLabelZh(), driveAccess);
-                String rn = primaryRoadName(accRoad.spans);
-                String accDetail = rn.isEmpty() ? ("前往 " + candEx.displayLabelZh()) : ("经 " + rn + " 前往 " + candEx.displayLabelZh());
-                accLeg = new NavLeg(
-                        driveAccess ? NavLeg.LegKind.DRIVE : NavLeg.LegKind.WALK,
-                        null, 0L, 0L, 0L,
-                        (driveAccess ? "驾车至 " : "步行至 ") + candEx.displayLabelZh(),
-                        accDetail,
-                        driveAccess ? DRIVE_COLOR_RGB : WALK_COLOR_RGB,
-                        accRoad.distanceM, accRoad.durationSec, 0,
-                        candEx, null, List.of(),
-                        accRoad.polylineXyz, accTurns
-                );
-                break;
-            } else if (isAllowedDirectFallback(accHoriz, accDy)
-                    || isStartInsideCoLocatedHub(graph, ctx.sx, ctx.sy, ctx.sz, ctx.startUnknownY, candEx)) {
-                chosenEntry = candEx;
-                double accStraight = dist3d(ctx.sx, ctx.sy, ctx.sz, candEx.x(), candEx.y(), candEx.z());
-                List<double[]> accPoly = List.of(new double[]{ctx.sx, ctx.sy, ctx.sz},
-                        new double[]{candEx.x(), candEx.y(), candEx.z()});
-                List<TurnInstruction> accTurns = List.of(
-                        new TurnInstruction(0, ctx.sx, ctx.sy, ctx.sz, TurnAction.STRAIGHT,
-                                candEx.displayLabelZh(), "步行前往进站口", 0.0,
-                                computeYawDeg(candEx.x() - ctx.sx, candEx.z() - ctx.sz)),
-                        new TurnInstruction(1, candEx.x(), candEx.y(), candEx.z(),
-                                TurnAction.ENTER_STATION, candEx.displayLabelZh(),
-                                gatePromptShort(candEx.fareControl()), accStraight,
-                                computeYawDeg(candEx.x() - ctx.sx, candEx.z() - ctx.sz))
-                );
-                accLeg = new NavLeg(
-                        NavLeg.LegKind.WALK, null, 0L, 0L, 0L,
-                        "步行至 " + candEx.displayLabelZh(),
-                        "站内通道前往 " + candEx.displayLabelZh(),
-                        WALK_COLOR_RGB, accStraight, connectorTimeSec(accStraight), 0,
-                        candEx, null, List.of(),
-                        accPoly, accTurns
-                );
-                break;
-            }
-        }
-        if (!accTooClose && accLeg == null) {
-            return new MaterializeOutcome(null, entryExit.stationId(), 0L);
-        }
-        entryExit = chosenEntry;
-        if (accLeg != null) {
-            legs.add(accLeg);
-        }
-
-        // 2. Transit & inter-station walk legs
-        List<String> transitLineSummary = new ArrayList<>();
-        int transitLegCount = 0;
-        for (int i = 1; i < tp.chain.size(); i++) {
-            TransitLabel step = tp.chain.get(i);
-            if (step.walkTransfer != null) {
-                StationExit fromEx = pickBestExitForStation(graph, step.prev.stationId, step.stationId);
-                StationExit toEx = pickBestExitForStation(graph, step.stationId, step.prev.stationId);
-                if (fromEx != null && toEx != null) {
-                    RoadPlan xferRoad = planRoadAStar(graph, fromEx.x(), fromEx.y(), fromEx.z(), false,
-                            toEx.x(), toEx.y(), toEx.z(), false, false, prefs, null, false, false);
-                    // Also try alternative exit pairs if the default pair lacked a mapped road link
-                    if (xferRoad == null) {
-                        List<StationExit> aList = graph.exitsForStation(step.prev.stationId);
-                        List<StationExit> bList = graph.exitsForStation(step.stationId);
-                        outerPair:
-                        for (int ai = 0; ai < Math.min(3, aList.size()); ai++) {
-                            for (int bi = 0; bi < Math.min(3, bList.size()); bi++) {
-                                StationExit ca = aList.get(ai);
-                                StationExit cb = bList.get(bi);
-                                if (ca == fromEx && cb == toEx) continue;
-                                RoadPlan rp = planRoadAStar(graph, ca.x(), ca.y(), ca.z(), false,
-                                        cb.x(), cb.y(), cb.z(), false, false, prefs, null, false, false);
-                                if (rp != null) {
-                                    fromEx = ca;
-                                    toEx = cb;
-                                    xferRoad = rp;
-                                    break outerPair;
-                                }
-                            }
-                        }
-                    }
-                    double xfHoriz = Math.hypot(toEx.x() - fromEx.x(), toEx.z() - fromEx.z());
-                    double xfDy = Math.abs(toEx.y() - fromEx.y());
-                    boolean coLocated = isCoLocatedStationComplex(fromEx, toEx);
-                    if (xferRoad == null && !isAllowedDirectFallback(xfHoriz, xfDy) && !coLocated) {
-                        return new MaterializeOutcome(null, 0L, 0L, step.prev.stationId, step.stationId);
-                    }
-                    List<double[]> poly = xferRoad != null ? xferRoad.polylineXyz
-                            : List.of(new double[]{fromEx.x(), fromEx.y(), fromEx.z()},
-                            new double[]{toEx.x(), toEx.y(), toEx.z()});
-                    double dist = xferRoad != null ? xferRoad.distanceM : dist3d(fromEx.x(), fromEx.y(), fromEx.z(), toEx.x(), toEx.y(), toEx.z());
-                    double dur = xferRoad != null ? xferRoad.durationSec : connectorTimeSec(dist);
-                    List<TurnInstruction> turns = xferRoad != null
-                            ? generateTurnInstructions(graph, poly, xferRoad.spans, toEx.displayLabelZh(), false)
-                            : List.of(new TurnInstruction(0, fromEx.x(), fromEx.y(), fromEx.z(),
-                            TurnAction.TRANSFER_TRANSIT, toEx.displayLabelZh(),
-                            coLocated ? "站内通道换乘" : "站外步行换乘", 0.0,
-                            computeYawDeg(toEx.x() - fromEx.x(), toEx.z() - fromEx.z())));
-                    legs.add(new NavLeg(
-                            NavLeg.LegKind.WALK, null, 0L, 0L, 0L,
-                            (coLocated ? "站内换乘至 " : "步行换乘至 ") + toEx.displayLabelZh(),
-                            (coLocated ? "站内换乘通道约 " : "出站步行约 ") + Math.round(dist) + "m",
-                            WALK_COLOR_RGB, dist, dur, 0,
-                            toEx, fromEx, List.of(), poly, turns
-                    ));
-                }
-            } else if (step.routeIdx >= 0) {
-                TransitRoute rt = ctx.allowedRoutes.get(step.routeIdx);
-                List<TransitStop> stops = rt.stops();
-                TransitStop board = stops.get(step.boardStopIdx);
-                TransitStop alight = stops.get(step.alightStopIdx);
-                int stopCount = step.alightStopIdx - step.boardStopIdx;
-
-                List<String> interNames = new ArrayList<>(Math.max(0, stopCount - 1));
-                List<double[]> poly = new ArrayList<>(stopCount + 1);
-                double legDist = 0.0;
-                for (int si = step.boardStopIdx; si <= step.alightStopIdx; si++) {
-                    TransitStop st = stops.get(si);
-                    poly.add(new double[]{st.x(), st.y(), st.z()});
-                    if (si > step.boardStopIdx) {
-                        TransitStop prev = stops.get(si - 1);
-                        legDist += dist3d(prev.x(), prev.y(), prev.z(), st.x(), st.y(), st.z());
-                    }
-                    if (si > step.boardStopIdx && si < step.alightStopIdx) {
-                        interNames.add(st.stationNameZh());
-                    }
-                }
-
-                double cruise = Math.max(5.0, rt.cruiseSpeedMps());
-                // P0.3: Truthful data-driven expected wait (no artificial 240s cap!)
-                double waitSec = Math.max(15.0, rt.headwaySec() * 0.5);
-                double legDur = waitSec + legDist / cruise + stopCount * 14.0
-                        + (rt.mode() == TransitMode.AIRPLANE ? 55.0 : 0.0);
-
-                StationExit legEntryEx = (transitLegCount == 0) ? entryExit
-                        : pickRepresentativeExit(graph, board.stationId());
-                StationExit legAlightEx = pickRepresentativeExit(graph, alight.stationId());
-                if (i == tp.chain.size() - 1) {
-                    legAlightEx = alightExit;
-                }
-
-                String lineLabel = rt.displayNameZh();
-                transitLineSummary.add(lineLabel);
-
-                String bName = stationLabelZh(board.stationNameZh());
-                String aName = stationLabelZh(alight.stationNameZh());
-                String detail = bName + " 上车 · " + stopCount + " 站至 " + aName;
-                List<TurnInstruction> turns = List.of(
-                        new TurnInstruction(0, board.x(), board.y(), board.z(),
-                                transitLegCount == 0 ? TurnAction.BOARD_TRANSIT : TurnAction.TRANSFER_TRANSIT,
-                                lineLabel, "在 " + bName + " " + board.platformName() + "号站台乘车",
-                                0.0, computeYawDeg(alight.x() - board.x(), alight.z() - board.z())),
-                        new TurnInstruction(poly.size() - 1, alight.x(), alight.y(), alight.z(),
-                                TurnAction.EXIT_STATION, aName,
-                                "到达 " + aName + " 下车",
-                                legDist, computeYawDeg(alight.x() - board.x(), alight.z() - board.z()))
-                );
-
-                int colorRgb = rt.colorRgb() != 0 ? (rt.colorRgb() & 0xFFFFFF) : rt.mode().defaultColorRgb();
-                String terminusZh = rt.terminusNameZh(step.boardStopIdx);
-                legs.add(new NavLeg(
-                        NavLeg.LegKind.TRANSIT,
-                        rt.mode(),
-                        rt.routeId(),
-                        board.platformId(),
-                        alight.platformId(),
-                        "乘坐 " + lineLabel + "（" + rt.mode().labelZh() + "）",
-                        detail,
-                        colorRgb,
-                        legDist,
-                        legDur,
-                        stopCount,
-                        legEntryEx,
-                        legAlightEx,
-                        interNames,
-                        poly,
-                        turns,
-                        board.platformName(),
-                        board.x(),
-                        board.y(),
-                        board.z(),
-                        terminusZh,
-                        alight.platformName()
-                ));
-                transitLegCount++;
-            }
-        }
-
-        if (transitLegCount == 0) {
-            return new MaterializeOutcome(null, 0L, 0L);
-        }
-
-        // 3. Egress leg: alightExit -> Goal (Walk) — try all exits of the destination station before rejecting!
-        List<StationExit> destCandidates = orderedStationExits(graph, alightExit, ctx.gx, ctx.gy, ctx.gz, ctx.goalUnknownY);
-        NavLeg egLeg = null;
-        boolean egTooClose = false;
-        StationExit chosenAlight = alightExit;
-        for (StationExit candEx : destCandidates) {
-            double egHoriz = Math.hypot(ctx.gx - candEx.x(), ctx.gz - candEx.z());
-            double egDy = ctx.goalUnknownY ? 0.0 : Math.abs(ctx.gy - candEx.y());
-            if (egHoriz < 8.0 && egDy <= STATION_COMPLEX_DY) {
-                chosenAlight = candEx;
-                egTooClose = true;
-                break;
-            }
-            RoadPlan egRoad = planRoadAStar(graph, candEx.x(), candEx.y(), candEx.z(), false,
-                    ctx.gx, ctx.gy, ctx.gz, ctx.goalUnknownY, ctx.goalIsStationExit, false, prefs, null, false, false);
-            if (egRoad != null) {
-                chosenAlight = candEx;
-                List<TurnInstruction> egTurns = generateTurnInstructions(graph, egRoad.polylineXyz, egRoad.spans, destName, false);
-                String rn = primaryRoadName(egRoad.spans);
-                String egDetail = rn.isEmpty() ? ("出站步行前往 " + destName) : ("经 " + rn + " 步行前往 " + destName);
-                egLeg = new NavLeg(
-                        NavLeg.LegKind.WALK, null, 0L, 0L, 0L,
-                        "步行前往 " + destName,
-                        egDetail,
-                        WALK_COLOR_RGB,
-                        egRoad.distanceM, egRoad.durationSec, 0,
-                        null, candEx, List.of(),
-                        egRoad.polylineXyz, egTurns
-                );
-                break;
-            } else if (isAllowedDirectFallback(egHoriz, egDy)) {
-                chosenAlight = candEx;
-                double egStraight = dist3d(candEx.x(), candEx.y(), candEx.z(), ctx.gx, ctx.gy, ctx.gz);
-                List<double[]> egPoly = List.of(new double[]{candEx.x(), candEx.y(), candEx.z()},
-                        new double[]{ctx.gx, ctx.gy, ctx.gz});
-                List<TurnInstruction> egTurns = List.of(
-                        new TurnInstruction(0, candEx.x(), candEx.y(), candEx.z(),
-                                TurnAction.EXIT_STATION, candEx.displayLabelZh(),
-                                "出站后步行前往 " + destName, 0.0,
-                                computeYawDeg(ctx.gx - candEx.x(), ctx.gz - candEx.z())),
-                        new TurnInstruction(1, ctx.gx, ctx.gy, ctx.gz,
-                                TurnAction.ARRIVE, destName, "到达目的地", egStraight,
-                                computeYawDeg(ctx.gx - candEx.x(), ctx.gz - candEx.z()))
-                );
-                egLeg = new NavLeg(
-                        NavLeg.LegKind.WALK, null, 0L, 0L, 0L,
-                        "步行前往 " + destName,
-                        "由 " + candEx.displayLabelZh() + " 出站步行前往 " + destName,
-                        WALK_COLOR_RGB,
-                        egStraight, connectorTimeSec(egStraight), 0,
-                        null, candEx, List.of(),
-                        egPoly, egTurns
-                );
-                break;
-            }
-        }
-        if (!egTooClose && egLeg == null) {
-            return new MaterializeOutcome(null, 0L, alightExit.stationId());
-        }
-        // Update final transit leg's alightExit if a better same-station exit was chosen
-        if (chosenAlight != alightExit) {
-            for (int li = legs.size() - 1; li >= 0; li--) {
-                NavLeg l = legs.get(li);
-                if (l.kind() == NavLeg.LegKind.TRANSIT) {
-                    legs.set(li, new NavLeg(
-                            l.kind(), l.transitMode(), l.routeId(), l.boardPlatformId(), l.alightPlatformId(),
-                            l.titleZh(), l.detailZh(), l.colorRgb(), l.distanceM(), l.durationSec(),
-                            l.stopCount(), l.entryExit(), chosenAlight,
-                            l.intermediateStops(), l.polylineXyz(), l.instructions(),
-                            l.boardPlatformName(), l.boardPlatformX(), l.boardPlatformY(), l.boardPlatformZ(),
-                            l.terminusNameZh(), l.alightPlatformName()
-                    ));
-                    break;
-                }
-            }
-        }
-        if (egLeg != null) {
-            legs.add(egLeg);
-        }
-
-        double totalDist = 0.0;
-        double totalDur = 0.0;
-        for (NavLeg l : legs) {
-            totalDist += l.distanceM();
-            totalDur += l.durationSec();
-        }
-        String lineChain = String.join(" → ", transitLineSummary);
-        String summary = formatSummary(totalDist, totalDur, lineChain);
-        return new MaterializeOutcome(buildRoute(labelZh, summary, Math.max(0, transitLegCount - 1), legs), 0L, 0L);
-    }
-
-    private static List<StationExit> orderedStationExits(
-            NavGraph graph, StationExit primary, double px, double py, double pz, boolean unknownY
-    ) {
-        List<StationExit> all = graph.exitsForStation(primary.stationId());
-        if (all.size() <= 1) {
-            return List.of(primary);
-        }
-        List<StationExit> sorted = new ArrayList<>(all);
-        sorted.sort(Comparator.comparingDouble(ex -> {
-            if (ex == primary) return -1.0;
-            return scoreExitProximity(px, py, pz, unknownY, ex);
-        }));
-        return sorted.size() > 8 ? sorted.subList(0, 8) : sorted;
-    }
-
-    // =========================================================================
     // Route Assembly, 12-Point Corridor Deduplication & Failure Diagnosis
     // =========================================================================
 
-    private static NavRoute buildRoute(String labelZh, String summaryZh, int transfers, List<NavLeg> legs) {
+    static NavRoute buildRoute(String labelZh, String summaryZh, int transfers, List<NavLeg> legs) {
         double totalDist = 0.0;
         double totalDur = 0.0;
         List<double[]> mapPts = new ArrayList<>();
@@ -2168,19 +1378,6 @@ public final class NavRouter {
         }
 
         return new NavRoute(labelZh, summaryZh, totalDist, totalDur, transfers, legs, mapPts);
-    }
-
-    private static boolean isDuplicateTransit(NavRoute cand, Set<Long> candRouteIds, List<TransitCandidate> existing) {
-        List<Long> candSeq = transitSignature(cand);
-        for (TransitCandidate tc : existing) {
-            if (transitSignature(tc.route).equals(candSeq)) {
-                return true;
-            }
-            if (candRouteIds.equals(tc.routeIds) && sameCorridor12Point(cand, tc.route)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static boolean isDuplicateRoute(NavRoute cand, List<CandidateHolder> existing) {
@@ -2211,7 +1408,7 @@ public final class NavRouter {
         return sig;
     }
 
-    private static boolean isAllowedDirectFallback(double horizM, double absDy) {
+    static boolean isAllowedDirectFallback(double horizM, double absDy) {
         if (horizM <= MAX_ROAD_SNAP_M && absDy <= MAX_SNAP_DY) {
             return true;
         }
@@ -2315,7 +1512,7 @@ public final class NavRouter {
      * P0.3 Top-3 diversity check: rejects any candidate that overlaps an existing route by
      * {@code >= 70%} or lacks a distinct divergence (> 35m) from existing corridors.
      */
-    private static boolean sameCorridor12Point(NavRoute a, NavRoute b) {
+    static boolean sameCorridor12Point(NavRoute a, NavRoute b) {
         List<double[]> sa = samplePoints(a.smoothedMapPoints(), 20);
         List<double[]> sb = samplePoints(b.smoothedMapPoints(), 20);
         if (sa.isEmpty() || sb.isEmpty()) {
@@ -2402,29 +1599,33 @@ public final class NavRouter {
 
     private static String explainFailure(
             NavGraph graph,
-            double sx, double sy, double sz,
-            double gx, double gy, double gz,
-            NavPreferences prefs
+            double sx, double sy, double sz, boolean startUnknownY,
+            NavTarget target,
+            NavPreferences prefs,
+            PlanDiagnostics diag
     ) {
+        double gx = target.x();
+        double gy = target.y();
+        double gz = target.z();
         boolean driveOnly = prefs.profile() == TravelProfile.DRIVE_ONLY;
         TravelProfile checkProf = driveOnly ? TravelProfile.DRIVE_ONLY : TravelProfile.WALK_ONLY;
         List<NearestEdgeHit> sRoads = graph.findNearbyEdgesStrict(
-                sx, sy, sz, checkProf, MAX_ROAD_SNAP_M, MAX_SNAP_DY, 1, false, true);
+                sx, sy, sz, checkProf, MAX_ROAD_SNAP_M, MAX_SNAP_DY, 1, startUnknownY, true);
         List<NearestEdgeHit> gRoads = graph.findNearbyEdgesStrict(
-                gx, gy, gz, checkProf, MAX_ROAD_SNAP_M, MAX_SNAP_DY, 1, false, true);
+                gx, gy, gz, checkProf, MAX_ROAD_SNAP_M, MAX_SNAP_DY, 1, target.unknownY(), true);
         List<StationExit> sEx = graph.findExitsNear(sx, sy, sz, MAX_ROAD_SNAP_M);
         List<StationExit> gEx = graph.findExitsNear(gx, gy, gz, MAX_ROAD_SNAP_M);
 
-        if (sRoads.isEmpty() && (driveOnly || sEx.isEmpty())) {
+        if (sRoads.isEmpty() && (driveOnly || (!diag.originInStation && sEx.isEmpty()))) {
             String hint = describeNearestUsableTarget(graph, sx, sy, sz, checkProf);
             return "起点附近 60 米内暂无同层连通道路" + (hint.isEmpty() ? "，请靠近主干道或车站出入口后再试" : ("，" + hint));
         }
-        if (gRoads.isEmpty() && (driveOnly || gEx.isEmpty())) {
+        if (gRoads.isEmpty() && (driveOnly || (!diag.goalDirectStation && !diag.goalSnappedRoad && gEx.isEmpty()))) {
             String hint = describeNearestUsableTarget(graph, gx, gy, gz, checkProf);
             return "目的地附近 60 米内暂无同层连通道路" + (hint.isEmpty() ? "，请将终点移至路面或车站出入口附近" : ("，" + hint));
         }
         if (driveOnly) {
-            RoadPlan walkCheck = planRoadAStar(graph, sx, sy, sz, false, gx, gy, gz, false, false, prefs, null, false, false);
+            RoadPlan walkCheck = planRoadAStar(graph, sx, sy, sz, startUnknownY, target, false, prefs, null, false, false);
             if (walkCheck != null) {
                 return "两地之间仅存在步行阶梯或窄径，普通车辆无法通行，可切换为「纯步行」或「驾车+公交」";
             }
@@ -2434,6 +1635,7 @@ public final class NavRouter {
             if (!prefs.allowsAnyTransitMode()) {
                 return "当前已避开所有公共交通方式，且两地暂无可直达地面道路，请取消部分避开项后再试";
             }
+            // Truthful diagnostic: ONLY blame avoidance settings if an unfiltered transit path ACTUALLY exists!
             List<String> avoided = new ArrayList<>();
             if (prefs.avoidHsr()) avoided.add("高铁");
             if (prefs.avoidAirplane()) avoided.add("飞机");
@@ -2443,8 +1645,19 @@ public final class NavRouter {
             if (prefs.avoidBoat()) avoided.add("轮渡");
             if (prefs.avoidCableCar()) avoided.add("缆车");
             if (!avoided.isEmpty()) {
-                return "按当前避开偏好（不坐" + String.join("、", avoided)
-                        + "）暂未找到可行换乘线路，建议取消部分避开项后再试";
+                boolean leastWalk = prefs.profile() == TravelProfile.WALK_PLUS_TRANSIT;
+                if (RaptorTransitRouter.hasAnyUnfilteredTransitPath(graph, sx, sy, sz, startUnknownY, target, leastWalk)) {
+                    return "按当前避开偏好（不坐" + String.join("、", avoided)
+                            + "）暂未找到可行换乘线路，建议取消部分避开项后再试";
+                }
+            }
+            if (diag.originReachableStations == 0) {
+                String hint = describeNearestConnectedTarget(graph, sx, sy, sz, TravelProfile.WALK_ONLY);
+                return "起点周边道路暂未与附近车站连通" + (hint.isEmpty() ? "，请靠近主干道或车站出入口后再试" : ("，" + hint));
+            }
+            if (diag.goalReachableStations == 0) {
+                String hint = describeNearestConnectedTarget(graph, gx, gy, gz, TravelProfile.WALK_ONLY);
+                return "目的地周边道路暂未与附近车站连通" + (hint.isEmpty() ? "，请尝试选择邻近车站或主干道" : ("，" + hint));
             }
             return "起终点之间暂未找到连通的道路或公共交通线路，请尝试选择邻近车站或主干道";
         }
@@ -2523,7 +1736,7 @@ public final class NavRouter {
         return e.passability().isWalkable();
     }
 
-    private static double edgeSpeedMps(RoadEdge e, boolean driving, NavPreferences prefs) {
+    static double edgeSpeedMps(RoadEdge e, boolean driving, NavPreferences prefs) {
         if (!driving) {
             return e.isStairway() ? 3.5 : 4.5;
         }
@@ -2538,7 +1751,7 @@ public final class NavRouter {
         };
     }
 
-    private static double edgeCostMultiplier(
+    static double edgeCostMultiplier(
             RoadEdge e,
             boolean driving,
             NavPreferences prefs,
@@ -2575,7 +1788,7 @@ public final class NavRouter {
         return dist3d / 3.8 + 6.0;
     }
 
-    private static double fareControlEntrySec(FareControl fc) {
+    static double fareControlEntrySec(FareControl fc) {
         return switch (fc) {
             case GATED -> 20.0;
             case VALIDATOR_ONLY -> 12.0;
@@ -2583,7 +1796,7 @@ public final class NavRouter {
         };
     }
 
-    private static double fareControlExitSec(FareControl fc) {
+    static double fareControlExitSec(FareControl fc) {
         return switch (fc) {
             case GATED -> 14.0;
             case VALIDATOR_ONLY -> 8.0;
@@ -2591,7 +1804,7 @@ public final class NavRouter {
         };
     }
 
-    private static String gatePromptShort(FareControl fc) {
+    static String gatePromptShort(FareControl fc) {
         return switch (fc) {
             case GATED -> "请刷卡通过闸机进站";
             case VALIDATOR_ONLY -> "进站时请在刷卡器打卡";
@@ -2664,7 +1877,7 @@ public final class NavRouter {
         return seen.size();
     }
 
-    private static void appendFullEdgePolyline(List<double[]> out, RoadEdge e, boolean forward) {
+    static void appendFullEdgePolyline(List<double[]> out, RoadEdge e, boolean forward) {
         int n = e.pointCount();
         if (forward) {
             for (int i = 0; i < n; i++) {
@@ -2677,7 +1890,7 @@ public final class NavRouter {
         }
     }
 
-    private static void appendSlicedEdgePolyline(
+    static void appendSlicedEdgePolyline(
             List<double[]> out,
             RoadEdge e,
             double rStart,
@@ -2737,7 +1950,7 @@ public final class NavRouter {
         return new double[]{e.x(n - 1), e.y(n - 1), e.z(n - 1)};
     }
 
-    private static void appendPointIfDistinct(List<double[]> out, double x, double y, double z) {
+    static void appendPointIfDistinct(List<double[]> out, double x, double y, double z) {
         if (!out.isEmpty()) {
             double[] last = out.get(out.size() - 1);
             if (Math.abs(last[0] - x) < 1e-3 && Math.abs(last[1] - y) < 1e-3 && Math.abs(last[2] - z) < 1e-3) {
@@ -2847,7 +2060,7 @@ public final class NavRouter {
         return LayerKind.SURFACE;
     }
 
-    private static String primaryRoadName(List<EdgeSpan> spans) {
+    static String primaryRoadName(List<EdgeSpan> spans) {
         Map<String, Double> lengths = new HashMap<>();
         for (EdgeSpan sp : spans) {
             String nm = sp.edge.bilingualName();
@@ -2866,7 +2079,7 @@ public final class NavRouter {
         return best;
     }
 
-    private static double computePolylineLength(List<double[]> pts) {
+    static double computePolylineLength(List<double[]> pts) {
         double sum = 0.0;
         for (int i = 1; i < pts.size(); i++) {
             double[] a = pts.get(i - 1);
@@ -2883,12 +2096,12 @@ public final class NavRouter {
         return Math.sqrt(dx * dx + dy * dy + dz * dz);
     }
 
-    private static String stationLabelZh(String name) {
+    static String stationLabelZh(String name) {
         if (name == null || name.isEmpty()) return "车站";
         return name.endsWith("站") ? name : name + "站";
     }
 
-    private static String formatSummary(double distM, double durSec, String tag) {
+    static String formatSummary(double distM, double durSec, String tag) {
         String durStr = formatDurationZh(durSec);
         String distStr = formatDistanceZh(distM);
         return (tag == null || tag.isEmpty()) ? (durStr + " · " + distStr) : (durStr + " · " + distStr + " · " + tag);
@@ -2920,55 +2133,22 @@ public final class NavRouter {
     // Internal Value Structures & Primitive Hash Maps (Zero Boxing in A*)
     // =========================================================================
 
+    private static final class PlanDiagnostics {
+        boolean originInStation;
+        boolean originSnappedRoad;
+        int originReachableStations;
+        boolean goalDirectStation;
+        boolean goalSnappedRoad;
+        int goalReachableStations;
+    }
+
     private record CandidateHolder(String labelZh, NavRoute route, Set<Long> transitRouteIds) {}
-    private record TransitCandidate(String label, NavRoute route, Set<Long> routeIds) {}
-    private record EdgeSpan(RoadEdge edge, int startPt, int endPt) {}
-    private record RoadPlan(List<double[]> polylineXyz, List<Integer> edgeIndices, List<EdgeSpan> spans,
-                            double distanceM, double durationSec) {}
+    record EdgeSpan(RoadEdge edge, int startPt, int endPt) {}
+    record RoadPlan(List<double[]> polylineXyz, List<Integer> edgeIndices, List<EdgeSpan> spans,
+                    double distanceM, double durationSec) {}
     private record GoalAnchor(NearestEdgeHit hit, boolean enterFromToNode, double remDistM,
                               double remEtaSec, double remCostSec) {}
     private record ArmState(int armId, int nodeId, double g, double etaSec, double f) {}
-
-    private record RouteStopRef(int routeIdx, int stopIdx) {}
-    private record AccessEntry(StationExit exit, boolean walkAccess, double accessSec, double straightM) {}
-    private record EgressEntry(StationExit exit, double egressSec, double straightM) {}
-    private record StationWalkTransfer(long toStationId, double distM, double walkSec) {}
-    private record StationStateKey(long stationId, boolean boarded) {}
-
-    private record TransitContext(
-            double sx, double sy, double sz, boolean startUnknownY,
-            double gx, double gy, double gz, boolean goalUnknownY,
-            boolean goalIsStationExit,
-            boolean leastWalking,
-            List<TransitRoute> allowedRoutes,
-            Map<Long, List<RouteStopRef>> stationBoardRefs,
-            Map<Long, List<StationWalkTransfer>> walkTransfers,
-            List<AccessEntry> originAccess,
-            List<EgressEntry> destEgress
-    ) {}
-
-    private record TransitLabel(
-            long stationId,
-            boolean boarded,
-            double costSec,
-            double etaSec,
-            int transfers,
-            TransitLabel prev,
-            int routeIdx,
-            int boardStopIdx,
-            int alightStopIdx,
-            AccessEntry originAccess,
-            StationWalkTransfer walkTransfer
-    ) {}
-
-    private record TransitPlan(
-            AccessEntry originAccess,
-            EgressEntry destEgress,
-            List<TransitLabel> chain,
-            Set<Long> usedRouteIds,
-            int transfers,
-            double estTotalSec
-    ) {}
 
     private static final class IntDoubleMap {
         private int[] keys;

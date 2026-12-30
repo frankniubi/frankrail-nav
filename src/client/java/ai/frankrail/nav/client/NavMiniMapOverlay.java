@@ -7,6 +7,7 @@ import ai.frankrail.nav.core.NavMiniMapProjection;
 import ai.frankrail.nav.core.NavRoute;
 import ai.frankrail.nav.core.NavStage;
 import ai.frankrail.nav.core.Passability;
+import ai.frankrail.nav.core.PlatformGuidanceInfo;
 import ai.frankrail.nav.core.RoadEdge;
 import ai.frankrail.nav.core.TurnAction;
 import ai.frankrail.nav.core.TurnInstruction;
@@ -84,6 +85,37 @@ public final class NavMiniMapOverlay {
     private NavMiniMapOverlay() {
     }
 
+    /**
+     * Pure-Java visibility gate for the bottom-right outdoor road mini-map.
+     *
+     * <p>Returns {@code true} (hide mini-map) whenever the active navigation phase or leg is
+     * in-station, transferring indoors, waiting on a platform, riding transit, or arrived —
+     * ensuring the road mini-map ONLY appears while driving or walking on outdoor roads and
+     * NEVER overlaps with the Opus 5.6 Platform Guidance card / 3D Platform Signpost / Strip Map.
+     */
+    public static boolean shouldHideForNavigationState(
+            NavStage stage,
+            NavLeg currentLeg,
+            PlatformGuidanceInfo platformGuidance
+    ) {
+        if (stage == NavStage.ENTERING_STATION
+                || stage == NavStage.WAITING_PLATFORM
+                || stage == NavStage.ON_BOARD
+                || stage == NavStage.ARRIVED) {
+            return true;
+        }
+        if (currentLeg != null) {
+            if (currentLeg.kind() == NavLeg.LegKind.TRANSIT) {
+                return true;
+            }
+            if (currentLeg.kind() == NavLeg.LegKind.WALK
+                    && (currentLeg.detailZh().startsWith("站内") || currentLeg.titleZh().startsWith("站内"))) {
+                return true;
+            }
+        }
+        return platformGuidance != null && (platformGuidance.insideStation() || platformGuidance.isTransfer());
+    }
+
     public static void render(DrawContext ctx, float tickDelta) {
         MinecraftClient mc = MinecraftClient.getInstance();
         if (mc == null || mc.player == null || mc.world == null || mc.options.hudHidden) {
@@ -100,26 +132,27 @@ public final class NavMiniMapOverlay {
             lastRenderNs = 0L;
             return;
         }
-        // P1-5: Obey toggle even in Minimal style! Hide on board transit!
+        // P1-5: Obey toggle even in Minimal style!
         if (!state.isActive() || state.isPaused() || !state.isShowRoadMiniMap()) {
             hasSmoothedYaw = false;
             lastRenderNs = 0L;
             return;
         }
-        NavStage stage = state.currentStage();
-        if (stage == NavStage.ON_BOARD || stage == NavStage.ARRIVED) {
-            return;
-        }
 
         NavRoute activeRoute = state.activeRouteSnapshot();
         if (activeRoute == null || activeRoute.legs().isEmpty()) {
+            hasSmoothedYaw = false;
+            lastRenderNs = 0L;
             return;
         }
 
         int legIdx = Math.max(0, Math.min(state.currentLegIndex(), activeRoute.legs().size() - 1));
         NavLeg currentLeg = activeRoute.legs().get(legIdx);
-        // P1-5: Never draw transit chords
-        if (currentLeg.kind() == NavLeg.LegKind.TRANSIT && stage == NavStage.WAITING_PLATFORM) {
+        NavStage stage = state.currentStage();
+        PlatformGuidanceInfo platGuidance = state.currentPlatformGuidance();
+        if (shouldHideForNavigationState(stage, currentLeg, platGuidance)) {
+            hasSmoothedYaw = false;
+            lastRenderNs = 0L;
             return;
         }
 

@@ -543,13 +543,30 @@ public final class NavSearch {
             int[] drvComps = new int[nEx];
             int[] wlkComps = new int[nEx];
             boolean[] strict4Drv = new boolean[nEx];
+            ExitRole[] roles = new ExitRole[nEx];
             int maxDrvComp = 0;
             int maxWlkComp = 0;
+            boolean anyStreetLike = false;
             for (int i = 0; i < nEx; i++) {
                 StationExit ex = stExits.get(i);
-                drvComps[i] = maxExitComponentSize(graph, ex, true);
-                wlkComps[i] = maxExitComponentSize(graph, ex, false);
-                strict4Drv[i] = hasStrict4ConnectedRoad(graph, ex, true, minDrv);
+                roles[i] = graph.exitRoleOf(ex);
+                if (!roles[i].isStrictlyNonStreet()) {
+                    anyStreetLike = true;
+                }
+            }
+            for (int i = 0; i < nEx; i++) {
+                StationExit ex = stExits.get(i);
+                // Strictly exclude indoor PLATFORM_HALL / NON_EXIT_SIGN / TRANSFER_CORRIDOR from street hub pools
+                if (anyStreetLike && roles[i].isStrictlyNonStreet()) {
+                    drvComps[i] = 0;
+                    wlkComps[i] = 0;
+                    strict4Drv[i] = false;
+                    continue;
+                }
+                drvComps[i] = roles[i].isDriveUsable() ? maxExitComponentSize(graph, ex, true) : 0;
+                wlkComps[i] = (roles[i].isWalkUsable() || roles[i] == ExitRole.CONCOURSE)
+                        ? maxExitComponentSize(graph, ex, false) : 0;
+                strict4Drv[i] = roles[i].isDriveUsable() && hasStrict4ConnectedRoad(graph, ex, true, minDrv);
                 if (drvComps[i] > maxDrvComp) maxDrvComp = drvComps[i];
                 if (wlkComps[i] > maxWlkComp) maxWlkComp = wlkComps[i];
             }
@@ -558,24 +575,31 @@ public final class NavSearch {
             List<StationExit> walkableExits = new ArrayList<>();
             for (int i = 0; i < nEx; i++) {
                 StationExit ex = stExits.get(i);
-                boolean drvOk = maxDrvComp >= minDrv
+                if (anyStreetLike && roles[i].isStrictlyNonStreet()) continue;
+                boolean drvOk = roles[i].isDriveUsable() && (maxDrvComp >= minDrv
                         ? (drvComps[i] >= minDrv)
-                        : (maxDrvComp >= Math.min(4, minDrv) && drvComps[i] == maxDrvComp);
+                        : (maxDrvComp >= Math.min(4, minDrv) && drvComps[i] == maxDrvComp));
                 if (drvOk) {
                     drivableExits.add(ex);
                 }
-                boolean wlkOk = maxWlkComp >= minWlk
+                boolean wlkOk = (roles[i].isWalkUsable() || roles[i] == ExitRole.CONCOURSE) && (maxWlkComp >= minWlk
                         ? (wlkComps[i] >= minWlk)
-                        : (maxWlkComp > 0 && wlkComps[i] == maxWlkComp);
+                        : (maxWlkComp > 0 && wlkComps[i] == maxWlkComp));
                 if (wlkOk) {
                     walkableExits.add(ex);
                 }
             }
 
-            // Choose canonical representative exit: strictly prefer surface connected exits (compSize >= 20, A1/C1)
-            // over underground 2-node stubs (e.g. MAIN Y=34, B2, F1)!
-            StationExit rep = selectHubRepresentative(stExits, drvComps, wlkComps, strict4Drv,
+            // Choose canonical representative exit: strictly prefer STREET_EXIT surface connected exits (compSize >= 20)
+            // over indoor PLATFORM_HALL / TRANSFER_CORRIDOR / NON_EXIT_SIGN or underground 2-node stubs!
+            StationExit rep = selectHubRepresentative(graph, stExits, roles, drvComps, wlkComps, strict4Drv,
                     drivableExits, walkableExits, maxDrvComp, maxWlkComp);
+
+            int streetExitCount = 0;
+            for (int i = 0; i < nEx; i++) {
+                if (!roles[i].isStrictlyNonStreet()) streetExitCount++;
+            }
+            int displayExitCount = streetExitCount > 0 ? streetExitCount : stExits.size();
 
             String stZh = rep.stationNameZh();
             String stEn = rep.stationNameEn();
@@ -583,7 +607,7 @@ public final class NavSearch {
             String lineSummary = lines.isEmpty() ? "轨道车站" : String.join(" / ", lines);
             String hubTitle = stZh.isEmpty() ? stEn : (stZh.endsWith("站") ? stZh : stZh + "站");
             String hubSub = (stEn.isEmpty() ? "" : stEn + " · ") + lineSummary
-                    + " · 共 " + stExits.size() + " 个出入口";
+                    + " · 共 " + displayExitCount + " 个出入口";
 
             SearchCandidate hubCand = new SearchCandidate(
                     "station:" + stationId,
@@ -594,16 +618,19 @@ public final class NavSearch {
                     stationId,
                     rep.exitCode()
             );
-            double hubBoost = 90.0 + Math.min(stExits.size() * 2.5, 25.0) + Math.min(lines.size() * 3.0, 15.0);
+            double hubBoost = 90.0 + Math.min(displayExitCount * 2.5, 25.0) + Math.min(lines.size() * 3.0, 15.0);
             entries.add(IndexEntry.of(hubCand, stZh, stEn, hubSub + " " + stZh + " " + stEn,
                     true, hubBoost, !drivableExits.isEmpty(), null, drivableExits, walkableExits));
 
-            // Individual exits
+            // Individual exits (exclude indoor PLATFORM_HALL & NON_EXIT_SIGN from outdoor exit search!)
             for (int i = 0; i < nEx; i++) {
                 StationExit ex = stExits.get(i);
-                boolean exDrivable = maxDrvComp >= minDrv
+                if (roles[i] == ExitRole.PLATFORM_HALL || roles[i] == ExitRole.NON_EXIT_SIGN) {
+                    continue;
+                }
+                boolean exDrivable = roles[i].isDriveUsable() && (maxDrvComp >= minDrv
                         ? (drvComps[i] >= minDrv)
-                        : isDrivableAccessibleExit(graph, ex);
+                        : isDrivableAccessibleExit(graph, ex));
                 String exTitle = ex.displayLabelZh();
                 String hint = ex.roadHint();
                 String exSub = (hint.isEmpty() ? lineSummary : hint)
@@ -776,7 +803,9 @@ public final class NavSearch {
     }
 
     private static StationExit selectHubRepresentative(
+            NavGraph graph,
             List<StationExit> stExits,
+            ExitRole[] roles,
             int[] drvComps,
             int[] wlkComps,
             boolean[] strict4Drv,
@@ -791,24 +820,35 @@ public final class NavSearch {
         } else if (!walkableExits.isEmpty()) {
             pool = walkableExits;
         } else {
-            int maxAny = Math.max(maxDrvComp, maxWlkComp);
             pool = new ArrayList<>();
             for (int i = 0; i < stExits.size(); i++) {
-                if (Math.max(drvComps[i], wlkComps[i]) == maxAny) {
+                if (!roles[i].isStrictlyNonStreet()) {
                     pool.add(stExits.get(i));
                 }
             }
             if (pool.isEmpty()) {
-                pool = stExits;
+                int maxAny = Math.max(maxDrvComp, maxWlkComp);
+                for (int i = 0; i < stExits.size(); i++) {
+                    if (Math.max(drvComps[i], wlkComps[i]) == maxAny) {
+                        pool.add(stExits.get(i));
+                    }
+                }
+                if (pool.isEmpty()) {
+                    pool = stExits;
+                }
             }
         }
 
-        // Rank within the connected pool: prefer strict surface exits (A1/C1/MAIN when connected) over deeper exits
+        // Rank within the connected pool: prefer STREET_EXIT surface exits over tunnels/concourses/deep stubs
         StationExit best = pool.get(0);
         double bestScore = Double.NEGATIVE_INFINITY;
         for (StationExit ex : pool) {
             int idx = stExits.indexOf(ex);
             double sc = 0.0;
+            ExitRole role = idx >= 0 ? roles[idx] : graph.exitRoleOf(ex);
+            if (role == ExitRole.STREET_EXIT) sc += 80.0;
+            else if (role == ExitRole.WALKWAY_TUNNEL) sc += 30.0;
+            else if (role.isStrictlyNonStreet()) sc -= 200.0;
             if (idx >= 0 && strict4Drv[idx]) sc += 50.0;
             String code = ex.exitCode();
             if ("MAIN".equalsIgnoreCase(code)) {

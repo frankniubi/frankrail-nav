@@ -8,6 +8,7 @@ import ai.frankrail.nav.core.NavPreferences;
 import ai.frankrail.nav.core.NavRoute;
 import ai.frankrail.nav.core.NavRouter;
 import ai.frankrail.nav.core.NavSearch;
+import ai.frankrail.nav.core.NavTarget;
 import ai.frankrail.nav.core.NavTextFormatter;
 import ai.frankrail.nav.core.RoadEdge;
 import ai.frankrail.nav.core.SearchCandidate;
@@ -354,8 +355,7 @@ public final class NavMainScreen extends Screen {
         double sz = customStart != null ? customStart[2] : playerZ();
         boolean startUnknownY = customStart != null && state.customStartUnknownY();
         boolean goalUnknownY = this.selectedDestUnknownY;
-        boolean goalIsExit = this.selectedDestIsStationExit
-                || dest.category() == SearchCandidate.Category.STATION_EXIT;
+        NavTarget navTarget = NavTarget.fromSearchCandidate(dest, goalUnknownY);
         NavPreferences prefs = ClientNavState.effectivePreferencesForPlayer(this.client, state.preferences());
 
         int seq = planSeq.incrementAndGet();
@@ -365,8 +365,7 @@ public final class NavMainScreen extends Screen {
         PLAN_EXECUTOR.execute(() -> {
             NavPlanResult result;
             try {
-                result = NavRouter.plan(graph, sx, sy, sz, startUnknownY,
-                        dest.x(), dest.y(), dest.z(), goalUnknownY, goalIsExit, dest.titleZh(), prefs);
+                result = NavRouter.plan(graph, sx, sy, sz, startUnknownY, navTarget, prefs);
             } catch (Exception e) {
                 result = NavPlanResult.failure("暂时无法规划前往目的地的路线");
             }
@@ -1097,9 +1096,8 @@ public final class NavMainScreen extends Screen {
                     state.selectRouteIndex(routeIdx);
                 } else {
                     state.startNavigation(
-                            selectedDest.x(), selectedDest.y(), selectedDest.z(),
-                            selectedDest.titleZh(), plannedRoutes, routeIdx,
-                            selectedDestUnknownY, selectedDestIsStationExit
+                            NavTarget.fromSearchCandidate(selectedDest, selectedDestUnknownY),
+                            plannedRoutes, routeIdx
                     );
                 }
                 close();

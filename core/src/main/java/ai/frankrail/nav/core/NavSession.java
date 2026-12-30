@@ -515,8 +515,8 @@ public final class NavSession {
             return lastSnapshot;
         }
 
-        // Global 10m arrival check on final leg (works on foot or driving)
-        if (finalDest != null && currentLegIndex >= legs.size() - 1) {
+        // Global 10m arrival check (always on final leg, and on any leg when on foot / stopped right at finalDest)
+        if (finalDest != null && (currentLegIndex >= legs.size() - 1 || (!inVehicle && speedMps < 5.0))) {
             double distFinal3d = NavRouter.dist3d(px, py, pz, finalDest[0], finalDest[1], finalDest[2]);
             double distFinal2d = Math.hypot(px - finalDest[0], pz - finalDest[2]);
             double dyFinal = Math.abs(py - finalDest[1]);
@@ -1043,7 +1043,14 @@ public final class NavSession {
             boolean pastExitMovingTowardPlatform = entryEx != null
                     && dist3dToPlat + 2.0 < distExitToPlat
                     && Math.hypot(px - entryEx.x(), pz - entryEx.z()) <= Math.max(40.0, distExitToPlat + 15.0);
-            insideStation = isTransfer || entryEx == null || distToExit <= 14.0 || pastExitMovingTowardPlatform;
+            long boardStId = entryEx != null ? entryEx.stationId()
+                    : (graph != null && leg.boardPlatformId() != 0L && graph.transitPlatformById(leg.boardPlatformId()) != null
+                    ? graph.transitPlatformById(leg.boardPlatformId()).stationId() : 0L);
+            boolean inStationArea = (graph != null && boardStId != 0L
+                    && graph.isPlayerInsideStationArea(px, py, pz, boardStId))
+                    || (entryEx != null && dist3dToPlat + 2.0 < distToExit && dist3dToPlat <= 60.0);
+            insideStation = isTransfer || entryEx == null || distToExit <= 14.0
+                    || pastExitMovingTowardPlatform || inStationArea;
 
             if (isTransfer) {
                 action = TurnAction.TRANSFER_TRANSIT;
@@ -1057,6 +1064,7 @@ public final class NavSession {
                 action = TurnAction.ENTER_STATION;
                 boolean movedPastGate = entryEx == null
                         || pastExitMovingTowardPlatform
+                        || (inStationArea && distToExit > 10.0)
                         || Math.abs(platY - py) + 2.0 < Math.abs(platY - entryEx.y());
                 if (movedPastGate) {
                     primary = "前往 " + platLabelZh + " · " + lineNameZh + termDir;
